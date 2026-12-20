@@ -70,6 +70,7 @@ from .inpainting.ballon_fill import (
     MODEL_BUBBLE_SHRINK_RATIO,
     PER_BLOCK_CNN_MAX_SIDE,
     inpaint_regions_per_block,
+    prefill_flat_and_smooth_regions,
     solid_fill_pure_bubbles,
 )
 from .mask_refinement import dispatch as dispatch_mask_refinement
@@ -3540,46 +3541,70 @@ class MangaTranslator:
                 pass
             self._log_cuda_memory_snapshot("inpainting/before_dispatch", include_peak=False)
         
-        # BT 式修复，两个独立开关：
-        # solid_fill_pure_bubbles - 纯色气泡直接填背景色跳过模型
+        # 修复辅助开关（两个独立开关）：
+        # solid_fill_pure_bubbles - 外圈纯色/平滑渐变免模型预填 + 气泡纯色填色兜底，跳过模型
         # per_block_inpainting - 按优化蒙版连通块规划分镜内局部裁窗逐块修复
         img_for_inpaint = ctx.img_rgb
         mask_for_inpaint = ctx.mask
-        solid_fill = getattr(config.inpainter, 'solid_fill_pure_bubbles', False)
+        solid_fill = bool(getattr(config.inpainter, 'solid_fill_pure_bubbles', False))
         per_block = (
             getattr(config.inpainter, 'per_block_inpainting', False)
             and config.inpainter.inpainter != Inpainter.blur
         )
         text_regions = getattr(ctx, 'text_regions', None) or []
-        if (solid_fill and text_regions) or per_block:
+        if solid_fill or per_block:
             try:
                 filled_img = ctx.img_rgb
                 remaining_mask = ctx.mask
-                if solid_fill and text_regions:
-                    # 修复蒙版决定实际可填区域；膨胀后的 raw 蒙版仅用于从气泡中扣除文字、采样背景色。
-                    mask_tight = getattr(ctx, 'mask_raw', None)
-                    if mask_tight is not None:
-                        if mask_tight.shape[:2] != ctx.mask.shape[:2]:
-                            mask_tight = cv2.resize(mask_tight, ctx.mask.shape[:2][::-1],
-                                                    interpolation=cv2.INTER_LINEAR)
-                        # BT REFINEMASK_INPAINT 等效：笔画掩码外扩 2px，
-                        # 盖住文字边缘抗锯齿像素，否则背景纯度采样会被灰边顶爆
-                        mask_tight = cv2.dilate(
-                            np.where(mask_tight >= 127, 255, 0).astype(np.uint8), None, iterations=2)
-                        try:
-                            self._prime_bubble_detection_cache(config, ctx)
-                            bubble_mask = erode_bubble_mask(
-                                ctx.bubble_mask,
-                                erode_ratio=MODEL_BUBBLE_SHRINK_RATIO,
+                if solid_fill:
+                    filled_img, remaining_mask, plain_count, smooth_count = (
+                        prefill_flat_and_smooth_regions(ctx.img_rgb, ctx.mask)
+                    )
+                    bubble_filled_count = 0
+                    if np.any(remaining_mask) and text_regions:
+                        # 对外圈贴近气泡黑边/线条而保守放过的残余块，回退到内缩气泡纯色填充；
+                        # 修复蒙版决定实际可填区域，膨胀后的 raw 蒙版仅用于扣除文字采样背景色。
+                        mask_tight = getattr(ctx, 'mask_raw', None)
+                        if mask_tight is not None:
+                            if mask_tight.shape[:2] != ctx.mask.shape[:2]:
+                                mask_tight = cv2.resize(
+                                    mask_tight,
+                                    ctx.mask.shape[:2][::-1],
+                                    interpolation=cv2.INTER_LINEAR,
+                                )
+                            # 笔画掩码外扩 2px，盖住文字边缘抗锯齿像素，否则背景纯度采样会被灰边顶爆
+                            mask_tight = cv2.dilate(
+                                np.where(mask_tight >= 127, np.uint8(255), np.uint8(0)),
+                                None,
+                                iterations=2,
                             )
-                        except Exception as bubble_exc:
-                            logger.warning(f"[Inpainting] Bubble detection failed; skipping solid-color filling: {bubble_exc}")
-                            bubble_mask = np.zeros(ctx.img_rgb.shape[:2], dtype=np.uint8)
-                        filled_img, remaining_mask, filled_count = solid_fill_pure_bubbles(
-                            ctx.img_rgb, ctx.mask, text_regions, mask_tight, bubble_mask,
-                            config.ocr.model_bubble_overlap_threshold)
-                        logger.info(
-                            f"[Inpainting] Filled solid-color bubbles directly: {filled_count}/{len(text_regions)} text regions skipped the inpainting model")
+                            try:
+                                self._prime_bubble_detection_cache(config, ctx)
+                                bubble_mask = erode_bubble_mask(
+                                    ctx.bubble_mask,
+                                    erode_ratio=MODEL_BUBBLE_SHRINK_RATIO,
+                                )
+                            except Exception as bubble_exc:
+                                logger.warning(
+                                    f"[Inpainting] Bubble detection failed; skipping bubble solid-fill fallback: {bubble_exc}"
+                                )
+                                bubble_mask = np.zeros(ctx.img_rgb.shape[:2], dtype=np.uint8)
+                            filled_img, remaining_mask, bubble_filled_count = solid_fill_pure_bubbles(
+                                filled_img,
+                                remaining_mask,
+                                text_regions,
+                                mask_tight,
+                                bubble_mask,
+                                config.ocr.model_bubble_overlap_threshold,
+                            )
+                    logger.info(
+                        f"[Inpainting] Pre-filled without model: "
+                        f"ring plain={plain_count}, smooth={smooth_count}, "
+                        f"bubble fallback={bubble_filled_count}/{len(text_regions)}"
+                    )
+                    if not np.any(remaining_mask):
+                        logger.info("[Inpainting] Remaining mask is empty after pre-fill; skipping inpainting model")
+                        return filled_img
 
                 if per_block:
                     if remaining_mask is ctx.mask:

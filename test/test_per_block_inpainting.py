@@ -116,7 +116,9 @@ def test_per_block_inpainting_masks_neighbor_unpainted_text_and_writes_back_only
 
 
 def test_raw_mask_is_reserved_for_solid_fill(monkeypatch):
-    image = np.zeros((8, 10, 3), dtype=np.uint8)
+    # 外圈放一条高对比气泡边线，使前置环填保守跳过、进入气泡纯色填色兜底路径
+    image = np.full((8, 10, 3), 240, dtype=np.uint8)
+    image[1, 1:9] = (0, 0, 0)
     refined_mask = np.zeros((8, 10), dtype=np.uint8)
     refined_mask[2:4, 2:8] = 255
     raw_mask = np.zeros((8, 10), dtype=np.uint8)
@@ -728,3 +730,188 @@ def test_per_block_inpainting_clears_cuda_caches_on_shape_change_and_exit(monkey
     except asyncio.CancelledError:
         pass
     assert len(clear_calls) == 2
+
+
+def test_prefill_plain_black_gray_and_white_without_bubble_mask():
+    img = np.full((120, 300, 3), 245, dtype=np.uint8)
+    img[:, 0:100] = (0, 0, 0)
+    img[:, 100:200] = (62, 62, 62)
+    rng = np.random.default_rng(42)
+    noise = rng.integers(-5, 6, size=(120, 100, 3), dtype=np.int16)
+    img[:, 100:200] = np.clip(img[:, 100:200].astype(np.int16) + noise, 0, 255).astype(np.uint8)
+    img[:, 200:300] = (255, 255, 255)
+
+    mask = np.zeros((120, 300), dtype=np.uint8)
+    mask[30:90, 30:70] = 255
+    mask[30:90, 130:170] = 255
+    mask[30:90, 230:270] = 255
+    img[mask > 0] = (200, 30, 180)
+
+    img_before = img.copy()
+    mask_before = mask.copy()
+
+    filled, rem, plain_cnt, smooth_cnt = ballon_fill.prefill_flat_and_smooth_regions(img, mask)
+
+    np.testing.assert_array_equal(img, img_before)
+    np.testing.assert_array_equal(mask, mask_before)
+    assert (plain_cnt, smooth_cnt) == (3, 0)
+    assert not rem.any()
+    np.testing.assert_array_equal(filled[50, 50], (0, 0, 0))
+    assert np.all(np.abs(filled[50, 150].astype(int) - 62) <= 2)
+    np.testing.assert_array_equal(filled[50, 250], (255, 255, 255))
+
+
+def test_prefill_excludes_neighbor_masked_component_from_ring():
+    """相邻仅 2px 的两个纯底文字块互不污染外圈采样。"""
+    img = np.zeros((80, 120, 3), dtype=np.uint8)
+    mask = np.zeros((80, 120), dtype=np.uint8)
+    mask[20:60, 20:50] = 255
+    mask[20:60, 52:82] = 255
+    img[mask > 0] = (255, 255, 255)
+
+    filled, rem, plain_cnt, smooth_cnt = ballon_fill.prefill_flat_and_smooth_regions(img, mask)
+
+    assert (plain_cnt, smooth_cnt) == (2, 0)
+    assert not rem.any()
+    assert (filled == 0).all()
+
+
+def test_prefill_rejects_line_and_light_halftone_screentone():
+    # 细线条紧邻掩码 -> 跳过
+    img_line = np.full((80, 80, 3), 240, dtype=np.uint8)
+    img_line[15:65, 52] = (10, 10, 10)
+    mask_line = np.zeros((80, 80), dtype=np.uint8)
+    mask_line[20:60, 20:50] = 255
+    img_line[mask_line > 0] = (0, 0, 0)
+    _, rem_line, pl, sl = ballon_fill.prefill_flat_and_smooth_regions(img_line, mask_line)
+    assert (pl, sl) == (0, 0)
+    np.testing.assert_array_equal(rem_line, mask_line)
+
+    # 浅网点（白底 255 + 228 点，约 11% 密度）-> plain_max=27 与 p95>16 共同拦截
+    img_tone = np.full((120, 120, 3), 255, dtype=np.uint8)
+    img_tone[::3, ::3] = (228, 228, 228)
+    mask_tone = np.zeros((120, 120), dtype=np.uint8)
+    mask_tone[30:90, 30:90] = 255
+    img_tone[mask_tone > 0] = (0, 0, 0)
+    _, rem_tone, pt, st = ballon_fill.prefill_flat_and_smooth_regions(img_tone, mask_tone)
+    assert (pt, st) == (0, 0)
+    np.testing.assert_array_equal(rem_tone, mask_tone)
+
+
+def test_prefill_smooth_gradient_large_curved_without_outer_border_bleed():
+    """大尺寸非线性渐变洞走线性平面 + 粗网格调和残差求解，且外圈外黑边框不得渗入洞内。"""
+    h, w = 520, 360
+    yy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+    xx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+    base_val = 20.0 + 180.0 * (0.75 * (yy ** 1.18) + 0.25 * xx)
+    gt = np.clip(np.round(np.repeat(base_val[:, :, None], 3, axis=2)), 0, 255).astype(np.uint8)
+    img = gt.copy()
+    img[0:52, :] = 0
+    img[468:, :] = 0
+    img[:, 0:42] = 0
+    img[:, 318:] = 0
+
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[60:460, 50:310] = 255
+    img[mask > 0] = (255, 0, 255)
+
+    filled, rem, plain_cnt, smooth_cnt = ballon_fill.prefill_flat_and_smooth_regions(img, mask)
+
+    assert (plain_cnt, smooth_cnt) == (0, 1)
+    assert not rem.any()
+    diff = np.abs(filled[mask > 0].astype(np.float32) - gt[mask > 0].astype(np.float32))
+    assert float(diff.mean()) < 1.5
+    assert float(diff.max()) <= 5.0
+    assert (filled[0:52, :] == 0).all()
+
+
+def test_prefill_rejects_collinear_ring_and_runaway_extrapolation():
+    # 退化窄带（min_eig < 4）-> 拒绝拟合
+    img1 = np.zeros((60, 60, 3), dtype=np.uint8)
+    for x in range(60):
+        img1[:, x] = min(255, x * 20)
+    mask1 = np.full((60, 60), 255, dtype=np.uint8)
+    mask1[:, 0:3] = 0
+    _, rem1, p1, s1 = ballon_fill.prefill_flat_and_smooth_regions(img1, mask1)
+    assert (p1, s1) == (0, 0)
+    np.testing.assert_array_equal(rem1, mask1)
+
+    # 单侧 8px 宽带（线性残差为 0 但向右外推远超外圈值域）-> 外推护栏拦截
+    img2 = np.zeros((60, 60, 3), dtype=np.uint8)
+    for x in range(60):
+        img2[:, x] = min(255, x * 6)
+    mask2 = np.full((60, 60), 255, dtype=np.uint8)
+    mask2[:, 0:8] = 0
+    _, rem2, p2, s2 = ballon_fill.prefill_flat_and_smooth_regions(img2, mask2, ring_px=8)
+    assert (p2, s2) == (0, 0)
+    np.testing.assert_array_equal(rem2, mask2)
+
+
+def test_prefill_preserves_rgba_alpha_and_supports_grayscale():
+    rgba = np.full((60, 60, 4), (120, 130, 140, 200), dtype=np.uint8)
+    rgba[20:40, 20:40, :3] = (0, 0, 0)
+    rgba[20:40, 20:40, 3] = 77
+    mask = np.zeros((60, 60), dtype=np.uint8)
+    mask[20:40, 20:40] = 255
+
+    filled_rgba, rem_rgba, p_cnt, s_cnt = ballon_fill.prefill_flat_and_smooth_regions(rgba, mask)
+    assert (p_cnt, s_cnt) == (1, 0)
+    assert not rem_rgba.any()
+    np.testing.assert_array_equal(filled_rgba[30, 30, :3], (120, 130, 140))
+    assert int(filled_rgba[30, 30, 3]) == 77
+
+    gray = np.full((60, 60), 180, dtype=np.uint8)
+    gray[20:40, 20:40] = 0
+    filled_g, rem_g, pg, sg = ballon_fill.prefill_flat_and_smooth_regions(gray, mask)
+    assert (pg, sg) == (1, 0)
+    assert not rem_g.any()
+    assert int(filled_g[30, 30]) == 180
+
+
+def test_run_inpainting_ring_prefill_skips_bubble_and_model_when_cleared(monkeypatch):
+    image = np.full((80, 80, 3), 40, dtype=np.uint8)
+    mask = np.zeros((80, 80), dtype=np.uint8)
+    mask[25:55, 25:55] = 255
+    image[mask > 0] = (255, 255, 255)
+    ctx = Context(
+        img_rgb=image,
+        mask=mask,
+        mask_raw=mask.copy(),
+        text_regions=[SimpleNamespace(xyxy=(25, 25, 55, 55))],
+    )
+
+    def fail_bubble(*args, **kwargs):
+        raise AssertionError("bubble detection should be skipped when ring prefill clears mask")
+
+    async def fail_dispatch(*args, **kwargs):
+        raise AssertionError("inpainting model should be skipped when ring prefill clears mask")
+
+    monkeypatch.setattr(translator_module, "detect_bubbles_with_mangalens", fail_bubble)
+    monkeypatch.setattr(translator_module, "dispatch_inpainting", fail_dispatch)
+
+    for per_block in (True, False):
+        cfg = _per_block_config(solid_fill=True)
+        cfg.inpainter.per_block_inpainting = per_block
+        res = asyncio.run(_translator_for_inpainting()._run_inpainting(cfg, ctx))
+        assert (res == 40).all()
+
+
+def test_run_inpainting_solid_fill_disabled_never_intercepts(monkeypatch):
+    image = np.zeros((60, 60, 3), dtype=np.uint8)
+    mask = np.zeros((60, 60), dtype=np.uint8)
+    mask[20:40, 20:40] = 255
+    ctx = Context(img_rgb=image, mask=mask, mask_raw=mask.copy(), text_regions=[])
+
+    called = []
+
+    async def fake_dispatch(inpainter, crop, msk, *args, **kwargs):
+        called.append(int(np.count_nonzero(msk)))
+        return np.full_like(crop, 77)
+
+    monkeypatch.setattr(translator_module, "dispatch_inpainting", fake_dispatch)
+
+    res = asyncio.run(
+        _translator_for_inpainting()._run_inpainting(_per_block_config(solid_fill=False), ctx)
+    )
+    assert called == [400]
+    assert (res[20:40, 20:40] == 77).all()

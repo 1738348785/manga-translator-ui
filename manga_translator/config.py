@@ -386,7 +386,7 @@ class InpainterConfig(BaseModel):
     force_use_torch_inpainting: bool = False
     """Force use PyTorch for inpainting instead of ONNX (useful if ONNX has memory issues)"""
     solid_fill_pure_bubbles: bool = False
-    """Use model-detected bubble masks to find solid-color bubbles, but fill only their intersection with the refined repair mask."""
+    """Pre-fill mask components with uniform or smooth-gradient outer rings (plus model-bubble solid-fill fallback) and skip the inpainting model for those areas."""
     per_block_inpainting: bool = False
     """Inpaint each isolated refined-mask component in a 2x crop instead of feeding the whole page to the model"""
     blur_radius: int = Field(default=0, ge=0, le=200)
