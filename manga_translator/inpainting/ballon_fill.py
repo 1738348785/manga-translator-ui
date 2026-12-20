@@ -1,13 +1,284 @@
-"""纯色气泡填色与逐块修复辅助。"""
+"""纯色/平滑背景免模型填色与逐块修复辅助。"""
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 
-from ..utils.bubble import calc_bbox_mask_overlap_ratio
-
 
 MODEL_BUBBLE_SHRINK_RATIO = 0.02
+
+# 外圈纯色与平滑渐变免模型预填参数：
+# - 在优化修复蒙版连通块外扩 RING_FILL_WIDTH_PX 像素、排除所有其他蒙版像素后采样背景环；
+# - 纯色环要求外圈全员与中位色的单通道最大偏差 <= RING_PLAIN_MAX_DIFF（碰到任意线条/网点即跳过）；
+# - 平滑渐变环通过外圈最小二乘平面拟合校验均值、95 分位、最大残差与 2D 覆盖度，
+#   并在粗网格上对边界残差求解调和方程（ΔR = 0），保证大渐变洞平滑无折痕、无外推失真。
+RING_FILL_WIDTH_PX = 4
+RING_FILL_MIN_PIXELS = 16
+RING_PLAIN_MAX_DIFF = 16
+RING_SMOOTH_MEAN_MAX = 6.0
+RING_SMOOTH_P95_MAX = 16.0
+RING_SMOOTH_PIXEL_MAX = 32.0
+RING_SMOOTH_MIN_COV_EIG = 4.0
+RING_SMOOTH_EXTRAP_MARGIN = 16.0
+RING_HARMONIC_MAX_SOLVE_SIDE = 80
+RING_HARMONIC_SOR_ITERS = 64
+
+
+def _fit_ring_plane(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    colors: np.ndarray,
+) -> Optional[Tuple[Tuple[float, float, np.ndarray, np.ndarray, np.ndarray], float, float, float]]:
+    """
+    在外圈采样点上拟合每通道最小二乘线性平面。
+
+    要求外圈坐标在二维空间具备足够展布（最小协方差特征值 >= RING_SMOOTH_MIN_COV_EIG），
+    防止贴边或被邻块夹成近一维条带时斜率病态发散。
+    返回 ((cx, cy, mean_c, ax, ay), worst_channel_mean_err, p95_err, max_err)。
+    """
+    n = len(xs)
+    if n < 3:
+        return None
+    x = xs.astype(np.float64)
+    y = ys.astype(np.float64)
+    cx = float(x.mean())
+    cy = float(y.mean())
+    dx = x - cx
+    dy = y - cy
+    xx = float(np.dot(dx, dx))
+    xy = float(np.dot(dx, dy))
+    yy = float(np.dot(dy, dy))
+    inv_n = 1.0 / float(n)
+    tr = (xx + yy) * inv_n
+    det_cov = (xx * yy - xy * xy) * (inv_n * inv_n)
+    disc = max(0.0, tr * tr * 0.25 - det_cov)
+    min_eig = tr * 0.5 - float(np.sqrt(disc))
+    det = xx * yy - xy * xy
+    if min_eig < RING_SMOOTH_MIN_COV_EIG or abs(det) < 1e-12:
+        return None
+
+    c = colors.astype(np.float64)
+    mean_c = c.mean(axis=0)
+    sx = dx @ c
+    sy = dy @ c
+    ax = (sx * yy - sy * xy) / det
+    ay = (sy * xx - sx * xy) / det
+    pred = mean_c[None, :] + dx[:, None] * ax[None, :] + dy[:, None] * ay[None, :]
+    err = np.abs(c - pred)
+    mean_err = float(err.mean(axis=0).max())
+    pixel_err = err.max(axis=1)
+    max_err = float(pixel_err.max())
+    p95_err = float(np.percentile(pixel_err, 95))
+    return (cx, cy, mean_c, ax, ay), mean_err, p95_err, max_err
+
+
+def _solve_harmonic_plane_fill(
+    src_roi: np.ndarray,
+    comp_local: np.ndarray,
+    ring_mask: np.ndarray,
+    plane_params: Tuple[float, float, np.ndarray, np.ndarray, np.ndarray],
+    ring_min: np.ndarray,
+    ring_max: np.ndarray,
+) -> Optional[np.ndarray]:
+    """
+    用“拟合线性平面 + 调和残差（ΔR = 0）”平滑填充单个连通块。
+
+    只将通过检验的外圈像素作为 Dirichlet 边界（不引入外圈之外未校验的线条或边框），
+    并校验平面在洞内未发生越界外推；返回填充后仅对应 comp_local 位置的 uint8 数组。
+    """
+    h, w = src_roi.shape[:2]
+    channels = src_roi.shape[2]
+    cx, cy, mean_c, ax, ay = plane_params
+
+    dx = np.arange(w, dtype=np.float32) - np.float32(cx)
+    dy = np.arange(h, dtype=np.float32) - np.float32(cy)
+    plane_full = (
+        mean_c.astype(np.float32)[None, None, :]
+        + dx[None, :, None] * ax.astype(np.float32)[None, None, :]
+        + dy[:, None, None] * ay.astype(np.float32)[None, None, :]
+    )
+
+    plane_comp = plane_full[comp_local]
+    if (
+        np.any(plane_comp < (ring_min - RING_SMOOTH_EXTRAP_MARGIN))
+        or np.any(plane_comp > (ring_max + RING_SMOOTH_EXTRAP_MARGIN))
+    ):
+        return None
+
+    residual_ring = np.where(
+        ring_mask[:, :, None],
+        src_roi.astype(np.float32) - plane_full,
+        np.float32(0.0),
+    )
+
+    longest = max(h, w)
+    if longest > RING_HARMONIC_MAX_SOLVE_SIDE:
+        scale = RING_HARMONIC_MAX_SOLVE_SIDE / float(longest)
+        sw = max(8, int(round(w * scale)))
+        sh = max(8, int(round(h * scale)))
+        ring_f = cv2.resize(ring_mask.astype(np.float32), (sw, sh), interpolation=cv2.INTER_AREA)
+        res_sum = cv2.resize(residual_ring, (sw, sh), interpolation=cv2.INTER_AREA)
+        if res_sum.ndim == 2:
+            res_sum = res_sum[:, :, None]
+        dirichlet = ring_f > 1e-6
+        if not np.any(dirichlet):
+            return None
+        u = np.zeros((sh, sw, channels), dtype=np.float32)
+        u[dirichlet] = res_sum[dirichlet] / ring_f[dirichlet, None]
+        solve_mask = ~dirichlet
+    else:
+        sh, sw = h, w
+        u = residual_ring.copy()
+        solve_mask = ~ring_mask
+
+    if np.any(solve_mask):
+        u_pad = np.pad(u, ((1, 1), (1, 1), (0, 0)), mode="edge")
+        gy, gx = np.ogrid[0:sh, 0:sw]
+        red = solve_mask & (((gy + gx) & 1) == 0)
+        black = solve_mask & (((gy + gx) & 1) == 1)
+        omega = np.float32(1.75)
+        one_m_w = np.float32(1.0 - omega)
+        cur = u_pad[1:sh + 1, 1:sw + 1]
+
+        for _ in range(RING_HARMONIC_SOR_ITERS):
+            avg = np.float32(0.25) * (
+                u_pad[0:sh, 1:sw + 1]
+                + u_pad[2:sh + 2, 1:sw + 1]
+                + u_pad[1:sh + 1, 0:sw]
+                + u_pad[1:sh + 1, 2:sw + 2]
+            )
+            cur[red] = one_m_w * cur[red] + omega * avg[red]
+            u_pad[0, 1:sw + 1] = u_pad[1, 1:sw + 1]
+            u_pad[-1, 1:sw + 1] = u_pad[-2, 1:sw + 1]
+            u_pad[1:sh + 1, 0] = u_pad[1:sh + 1, 1]
+            u_pad[1:sh + 1, -1] = u_pad[1:sh + 1, -2]
+
+            avg = np.float32(0.25) * (
+                u_pad[0:sh, 1:sw + 1]
+                + u_pad[2:sh + 2, 1:sw + 1]
+                + u_pad[1:sh + 1, 0:sw]
+                + u_pad[1:sh + 1, 2:sw + 2]
+            )
+            cur[black] = one_m_w * cur[black] + omega * avg[black]
+            u_pad[0, 1:sw + 1] = u_pad[1, 1:sw + 1]
+            u_pad[-1, 1:sw + 1] = u_pad[-2, 1:sw + 1]
+            u_pad[1:sh + 1, 0] = u_pad[1:sh + 1, 1]
+            u_pad[1:sh + 1, -1] = u_pad[1:sh + 1, -2]
+
+        res_solved = u_pad[1:sh + 1, 1:sw + 1]
+    else:
+        res_solved = u
+
+    if (sh, sw) != (h, w):
+        res_solved = cv2.resize(res_solved, (w, h), interpolation=cv2.INTER_LINEAR)
+        if res_solved.ndim == 2:
+            res_solved = res_solved[:, :, None]
+
+    filled_comp = np.clip(np.round(plane_comp + res_solved[comp_local]), 0, 255).astype(np.uint8)
+    return filled_comp
+
+
+def prefill_flat_and_smooth_regions(
+    img: np.ndarray,
+    mask: np.ndarray,
+    ring_px: int = RING_FILL_WIDTH_PX,
+    min_ring_px: int = RING_FILL_MIN_PIXELS,
+    plain_max_diff: int = RING_PLAIN_MAX_DIFF,
+    smooth_mean_max: float = RING_SMOOTH_MEAN_MAX,
+    smooth_p95_max: float = RING_SMOOTH_P95_MAX,
+    smooth_pixel_max: float = RING_SMOOTH_PIXEL_MAX,
+) -> Tuple[np.ndarray, np.ndarray, int, int]:
+    """
+    不依赖气泡框的前置免模型填充：按优化修复蒙版的连通块采样外圈未遮罩背景环，
+    对纯色背景（黑/灰/白旁白、气泡模型漏检纯色气泡）直接填中位色，
+    对平滑渐变背景用线性平面 + 调和残差平滑填充，含线条/网点/复杂画面的块保持不变。
+
+    Args:
+        img: RGB、RGBA 或灰度工作图（不原地修改）
+        mask: 修复掩码（与 img 同高宽；不原地修改）
+        ring_px: 外圈采样环宽度（像素）
+        min_ring_px: 允许判定的最少外圈有效背景像素数
+        plain_max_diff: 纯色环判定允许的单通道最大偏差
+        smooth_mean_max: 平滑渐变平面拟合允许的最差通道平均残差上限
+        smooth_p95_max: 平滑渐变平面拟合允许的 95 分位残差上限（防止浅网点误判）
+        smooth_pixel_max: 平滑渐变平面拟合允许的单像素最大残差上限
+
+    Returns:
+        (filled_img, remaining_mask, plain_count, smooth_count)
+    """
+    filled_img = img.copy()
+    remaining_mask = mask.copy()
+    if img.size == 0 or mask.size == 0 or not np.any(mask):
+        return filled_img, remaining_mask, 0, 0
+
+    im_h, im_w = img.shape[:2]
+    if img.ndim == 2:
+        src_work = img[:, :, None]
+        dst_work = filled_img[:, :, None]
+    elif img.ndim == 3 and img.shape[2] == 4:
+        src_work = img[:, :, :3]
+        dst_work = filled_img[:, :, :3]
+    else:
+        src_work = img
+        dst_work = filled_img
+
+    ring_w = max(1, int(ring_px))
+    covered = (mask > 0).astype(np.uint8)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(covered, connectivity=8)
+    if num_labels <= 1:
+        return filled_img, remaining_mask, 0, 0
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (2 * ring_w + 1, 2 * ring_w + 1))
+    plain_count = 0
+    smooth_count = 0
+
+    for label_idx in range(1, num_labels):
+        x, y, w, h, area = map(int, stats[label_idx])
+        if area <= 0:
+            continue
+        ox1 = max(0, x - ring_w)
+        oy1 = max(0, y - ring_w)
+        ox2 = min(im_w, x + w + ring_w)
+        oy2 = min(im_h, y + h + ring_w)
+
+        comp_local = labels[oy1:oy2, ox1:ox2] == label_idx
+        dil = cv2.dilate(comp_local.astype(np.uint8), kernel, iterations=1)
+        ring_mask = (dil > 0) & (covered[oy1:oy2, ox1:ox2] == 0)
+
+        ys_loc, xs_loc = np.nonzero(ring_mask)
+        if len(xs_loc) < min_ring_px:
+            continue
+
+        src_roi = src_work[oy1:oy2, ox1:ox2]
+        ring_colors = src_roi[ring_mask]
+        med_u8 = np.clip(np.round(np.median(ring_colors, axis=0)), 0, 255).astype(np.uint8)
+        plain_max = int(np.abs(ring_colors.astype(np.int16) - med_u8.astype(np.int16)).max())
+        if plain_max <= plain_max_diff:
+            dst_work[oy1:oy2, ox1:ox2][comp_local] = med_u8
+            remaining_mask[oy1:oy2, ox1:ox2][comp_local] = 0
+            plain_count += 1
+            continue
+
+        fit = _fit_ring_plane(xs_loc, ys_loc, ring_colors)
+        if fit is None:
+            continue
+        plane_params, mean_err, p95_err, max_err = fit
+        if (
+            mean_err <= smooth_mean_max
+            and p95_err <= smooth_p95_max
+            and max_err <= smooth_pixel_max
+        ):
+            ring_min = ring_colors.min(axis=0).astype(np.float32)
+            ring_max = ring_colors.max(axis=0).astype(np.float32)
+            filled_comp = _solve_harmonic_plane_fill(
+                src_roi, comp_local, ring_mask, plane_params, ring_min, ring_max
+            )
+            if filled_comp is not None:
+                dst_work[oy1:oy2, ox1:ox2][comp_local] = filled_comp
+                remaining_mask[oy1:oy2, ox1:ox2][comp_local] = 0
+                smooth_count += 1
+
+    return filled_img, remaining_mask, plain_count, smooth_count
 
 
 def solid_fill_pure_bubbles(
@@ -35,13 +306,13 @@ def solid_fill_pure_bubbles(
     filled_img = img.copy()
     remaining_mask = mask.copy()
     rgb = filled_img[:, :, :3] if filled_img.ndim == 3 and filled_img.shape[2] == 4 else filled_img
-    tight_bin = np.where(mask_tight >= 127, 255, 0).astype(np.uint8)
-    bubble_bin = np.where(bubble_mask > 0, 255, 0).astype(np.uint8)
-    if not np.any(bubble_bin):
+    im_h, im_w = rgb.shape[:2]
+    if not np.any(bubble_mask) or not np.any(mask):
         return filled_img, remaining_mask, 0
 
-    num_labels, label_map = cv2.connectedComponents(
-        np.where(bubble_bin > 0, 1, 0).astype(np.uint8),
+    bubble_bin = (bubble_mask > 0).astype(np.uint8)
+    num_labels, label_map, stats, _ = cv2.connectedComponentsWithStats(
+        bubble_bin,
         connectivity=8,
     )
     overlap_threshold = max(0.0, min(float(overlap_threshold), 1.0))
@@ -57,16 +328,45 @@ def solid_fill_pure_bubbles(
 
     filled_regions = set()
     for label_idx in range(1, num_labels):
-        region_bubble = np.where(label_map == label_idx, 255, 0).astype(np.uint8)
-        matched_regions = {
-            idx for idx, bbox in enumerate(region_bboxes)
-            if calc_bbox_mask_overlap_ratio(bbox, region_bubble) >= overlap_threshold
-        }
+        bx, by, bw, bh, area = map(int, stats[label_idx])
+        if area <= 0:
+            continue
+        bx2 = bx + bw
+        by2 = by + bh
+        comp_roi = label_map[by:by2, bx:bx2] == label_idx
+
+        matched_regions = set()
+        for idx, (rx, ry, rw, rh) in enumerate(region_bboxes):
+            rx1 = max(rx, 0)
+            ry1 = max(ry, 0)
+            rx2 = min(rx + rw, im_w)
+            ry2 = min(ry + rh, im_h)
+            if rx2 <= rx1 or ry2 <= ry1:
+                overlap = 0.0
+            else:
+                ix1 = max(rx1, bx)
+                iy1 = max(ry1, by)
+                ix2 = min(rx2, bx2)
+                iy2 = min(ry2, by2)
+                if ix2 <= ix1 or iy2 <= iy1:
+                    overlap = 0.0
+                else:
+                    overlap = np.count_nonzero(
+                        comp_roi[iy1 - by:iy2 - by, ix1 - bx:ix2 - bx]
+                    ) / max(float(rw * rh), 1.0)
+            if overlap >= overlap_threshold:
+                matched_regions.add(idx)
         if not matched_regions:
             continue
 
-        non_text_mask = cv2.bitwise_and(region_bubble, 255 - tight_bin)
-        non_text_px = rgb[non_text_mask > 0]
+        # 气泡蒙版只负责识别候选气泡；实际填色严格限制在修复蒙版内。
+        fill_roi = comp_roi & (mask[by:by2, bx:bx2] > 0)
+        if not np.any(fill_roi):
+            continue
+
+        non_text_roi = comp_roi & (mask_tight[by:by2, bx:bx2] < 127)
+        rgb_roi = rgb[by:by2, bx:bx2]
+        non_text_px = rgb_roi[non_text_roi]
         if not non_text_px.size:
             continue
         average_bg_color = np.median(non_text_px, axis=0)
@@ -75,12 +375,8 @@ def solid_fill_pure_bubbles(
         if np.max(std_rgb) >= inpaint_thresh:
             continue
 
-        # 气泡蒙版只负责识别候选气泡；实际填色严格限制在修复蒙版内。
-        fill_region = (region_bubble > 0) & (mask > 0)
-        if not np.any(fill_region):
-            continue
-        rgb[fill_region] = np.clip(np.round(average_bg_color), 0, 255).astype(np.uint8)
-        remaining_mask[fill_region] = 0
+        rgb_roi[fill_roi] = np.clip(np.round(average_bg_color), 0, 255).astype(np.uint8)
+        remaining_mask[by:by2, bx:bx2][fill_roi] = 0
         filled_regions.update(matched_regions)
 
     return filled_img, remaining_mask, len(filled_regions)
@@ -159,8 +455,9 @@ def _downscale_crop_and_mask(
     crop_small = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_AREA)
     msk_small = np.where(
         cv2.resize(msk.astype(np.float32), (nw, nh), interpolation=cv2.INTER_AREA) > 0,
-        255, 0,
-    ).astype(np.uint8)
+        np.uint8(255),
+        np.uint8(0),
+    )
     return crop_small, msk_small
 
 
@@ -557,7 +854,7 @@ async def inpaint_regions_per_block(
     """
     result = img.copy()
     im_h, im_w = result.shape[:2]
-    mask_bin = np.where(remaining_mask > 0, 255, 0).astype(np.uint8)
+    mask_bin = (remaining_mask > 0).astype(np.uint8)
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask_bin, connectivity=8)
     if num_labels <= 1:
         return result, 0
@@ -617,7 +914,11 @@ async def inpaint_regions_per_block(
     for canvas, (ex1, ey1, ex2, ey2), members in blocks:
         block_sel = np.isin(labels[ey1:ey2, ex1:ex2], members)
         # 裁窗内所有尚未修复的文字都打上掩码（含邻近未修块），防止模型把隔壁原文当纹理抄入洞中
-        msk = np.where((remaining_mask[ey1:ey2, ex1:ex2] > 0) | block_sel, 255, 0).astype(np.uint8)
+        msk = np.where(
+            (remaining_mask[ey1:ey2, ex1:ex2] > 0) | block_sel,
+            np.uint8(255),
+            np.uint8(0),
+        )
         crop = result[ey1:ey2, ex1:ex2].copy()
         if use_canvas_buckets:
             crop_in, msk_in, ch, cw = _pad_to_square(crop, msk, canvas)
