@@ -422,6 +422,12 @@ class TextBlock(object):
             if isinstance(raw_det_label, str) and raw_det_label.strip()
             else None
         )
+        raw_sub_lines = kwargs.get('sub_lines')
+        self.sub_lines: Optional[List] = (
+            list(raw_sub_lines)
+            if isinstance(raw_sub_lines, list) and len(raw_sub_lines) >= 2
+            else None
+        )
 
         # 可选：从 JSON 读取的渲染中心（优先于 lines 自动计算中心）
         center_override = kwargs.get('center', None)
@@ -696,6 +702,9 @@ class TextBlock(object):
         det_label = getattr(self, 'det_label', None)
         if isinstance(det_label, str) and det_label.strip():
             result['det_label'] = det_label.strip().lower()
+        sub_lines = getattr(self, 'sub_lines', None)
+        if getattr(self, 'is_block_box', False) and isinstance(sub_lines, list) and len(sub_lines) >= 2:
+            result['sub_lines'] = sub_lines
         result.update(render_box_extra)
         return result
 

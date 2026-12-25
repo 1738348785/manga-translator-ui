@@ -44,6 +44,7 @@ from .utils.box_workflow import (
     encode_single_channel_mask_b64,
     ensure_mask_raw_covers_regions,
     load_detected_boxes_payload,
+    normalize_lines_array,
     resolve_saved_region_world_lines,
     serialize_detected_panels,
 )
@@ -3345,80 +3346,7 @@ class MangaTranslator:
             if removed_start_chars:  
                 logger.info(f'Removed leading characters: "{removed_start_chars}" from "{original_text}"')  
             
-            # Modified filtering condition: handle incomplete parentheses  
-            bracket_pairs = {  
-                '(': ')', '（': '）', '[': ']', '【': '】', '{': '}', '〔': '〕', '〈': '〉', '「': '」',  
-                '"': '"', '＂': '＂', "'": "'", "“": "”", '《': '》', '『': '』', '〝': '〞', '﹁': '﹂', '﹃': '﹄',  
-                '⸂': '⸃', '⸄': '⸅', '⸉': '⸊', '⸌': '⸍', '⸜': '⸝', '⸠': '⸡', '‹': '›', '«': '»', '＜': '＞', '<': '>'  
-            }   
-            left_symbols = set(bracket_pairs.keys())  
-            right_symbols = set(bracket_pairs.values())  
-            
-            has_brackets = any(s in stripped_text for s in left_symbols) or any(s in stripped_text for s in right_symbols)  
-            
-            if has_brackets:  
-                result_chars = []  
-                stack = []  
-                to_skip = []    
-                
-                # 第一次遍历：标记匹配的括号  
-                # First traversal: mark matching brackets
-                for i, char in enumerate(stripped_text):  
-                    if char in left_symbols:  
-                        stack.append((i, char))  
-                    elif char in right_symbols:  
-                        if stack:  
-                            # 有对应的左括号，出栈  
-                            # There is a corresponding left bracket, pop the stack
-                            stack.pop()  
-                        else:  
-                            # 没有对应的左括号，标记为删除  
-                            # No corresponding left parenthesis, marked for deletion
-                            to_skip.append(i)  
-                
-                # 标记未匹配的左括号为删除
-                # Mark unmatched left brackets as delete  
-                for pos, _ in stack:  
-                    to_skip.append(pos)  
-                
-                has_removed_symbols = len(to_skip) > 0  
-                
-                # 第二次遍历：处理匹配但不对应的括号
-                # Second pass: Process matching but mismatched brackets
-                stack = []  
-                for i, char in enumerate(stripped_text):  
-                    if i in to_skip:  
-                        # 跳过孤立的括号
-                        # Skip isolated parentheses
-                        continue  
-                        
-                    if char in left_symbols:  
-                        stack.append(char)  
-                        result_chars.append(char)  
-                    elif char in right_symbols:  
-                        if stack:  
-                            left_bracket = stack.pop()  
-                            expected_right = bracket_pairs.get(left_bracket)  
-                            
-                            if char != expected_right:  
-                                # 替换不匹配的右括号为对应左括号的正确右括号
-                                # Replace mismatched right brackets with the correct right brackets corresponding to the left brackets
-                                result_chars.append(expected_right)  
-                                logger.info(f'Fixed mismatched bracket: replaced "{char}" with "{expected_right}"')  
-                            else:  
-                                result_chars.append(char)  
-                    else:  
-                        result_chars.append(char)  
-                
-                new_stripped_text = ''.join(result_chars)  
-                
-                if has_removed_symbols:  
-                    logger.info(f'Removed unpaired bracket from "{stripped_text}"')  
-                
-                if new_stripped_text != stripped_text and not has_removed_symbols:  
-                    logger.info(f'Fixed brackets: "{stripped_text}" → "{new_stripped_text}"')  
-                
-                stripped_text = new_stripped_text  
+            stripped_text = self._clean_unpaired_brackets(stripped_text)
               
             region.text = stripped_text.strip()
 
@@ -3469,6 +3397,61 @@ class MangaTranslator:
         
         
         return text_regions
+
+    @staticmethod
+    def _clean_unpaired_brackets(stripped_text: str) -> str:
+        """Remove unpaired brackets and fix mismatched closing brackets."""
+        bracket_pairs = {
+            '(': ')', '（': '）', '[': ']', '【': '】', '{': '}', '〔': '〕', '〈': '〉', '「': '」',
+            '"': '"', '＂': '＂', "'": "'", "“": "”", '《': '》', '『': '』', '〝': '〞', '﹁': '﹂', '﹃': '﹄',
+            '⸂': '⸃', '⸄': '⸅', '⸉': '⸊', '⸌': '⸍', '⸜': '⸝', '⸠': '⸡', '‹': '›', '«': '»', '＜': '＞', '<': '>'
+        }
+        left_symbols = set(bracket_pairs.keys())
+        right_symbols = set(bracket_pairs.values())
+        if not (any(s in stripped_text for s in left_symbols) or any(s in stripped_text for s in right_symbols)):
+            return stripped_text
+
+        stack = []
+        to_skip = []
+        for i, char in enumerate(stripped_text):
+            if char in left_symbols:
+                stack.append((i, char))
+            elif char in right_symbols:
+                if stack:
+                    stack.pop()
+                else:
+                    to_skip.append(i)
+        for pos, _ in stack:
+            to_skip.append(pos)
+
+        has_removed_symbols = len(to_skip) > 0
+        skip_set = set(to_skip)
+        result_chars = []
+        stack = []
+        for i, char in enumerate(stripped_text):
+            if i in skip_set:
+                continue
+            if char in left_symbols:
+                stack.append(char)
+                result_chars.append(char)
+            elif char in right_symbols:
+                if stack:
+                    left_bracket = stack.pop()
+                    expected_right = bracket_pairs.get(left_bracket)
+                    if char != expected_right:
+                        result_chars.append(expected_right)
+                        logger.info(f'Fixed mismatched bracket: replaced "{char}" with "{expected_right}"')
+                    else:
+                        result_chars.append(char)
+            else:
+                result_chars.append(char)
+
+        new_stripped_text = ''.join(result_chars)
+        if has_removed_symbols:
+            logger.info(f'Removed unpaired bracket from "{stripped_text}"')
+        elif new_stripped_text != stripped_text:
+            logger.info(f'Fixed brackets: "{stripped_text}" → "{new_stripped_text}"')
+        return new_stripped_text
 
     def _filter_regions_by_min_area(
         self,
@@ -3598,6 +3581,15 @@ class MangaTranslator:
                         estimated_line_count=getattr(textline, 'estimated_line_count', None),
                         detected_direction=getattr(textline, 'detected_direction', None),
                         det_label=getattr(textline, 'det_label', None),
+                        sub_lines=(
+                            [
+                                np.asarray(sq.pts, dtype=np.float64).tolist()
+                                for sq in (getattr(textline, 'sub_textlines', None) or [])
+                                if getattr(sq, 'pts', None) is not None
+                            ]
+                            if len(getattr(textline, 'sub_textlines', None) or []) >= 2
+                            else None
+                        ),
                     )
                 )
 
@@ -3741,6 +3733,34 @@ class MangaTranslator:
         base_mask_raw = payload.get("detect_mask_raw")
         from_detect_only = bool(payload.get("detect_only", False))
 
+        # Align saved box coordinates if upscale settings changed between detect_only and resume.
+        scale_x, scale_y = 1.0, 1.0
+        ref_w, ref_h = None, None
+        if base_mask_raw is not None and getattr(base_mask_raw, "ndim", 0) >= 2:
+            ref_h, ref_w = int(base_mask_raw.shape[0]), int(base_mask_raw.shape[1])
+        else:
+            ow = payload.get("original_width")
+            oh = payload.get("original_height")
+            if isinstance(ow, (int, float)) and isinstance(oh, (int, float)) and ow > 0 and oh > 0:
+                ref_w, ref_h = int(ow), int(oh)
+        if ref_w and ref_h and (abs(ref_w - img_w) > 2 or abs(ref_h - img_h) > 2):
+            scale_x = float(img_w) / float(ref_w)
+            scale_y = float(img_h) / float(ref_h)
+            logger.warning(
+                f"[Translate from Boxes] Image size ({img_w}x{img_h}) differs from saved JSON reference "
+                f"({ref_w}x{ref_h}); rescaling box coordinates by ({scale_x:.3f}, {scale_y:.3f})."
+            )
+            if ctx.detected_panels:
+                ctx.detected_panels = [
+                    (
+                        int(round(x1 * scale_x)),
+                        int(round(y1 * scale_y)),
+                        int(round(x2 * scale_x)),
+                        int(round(y2 * scale_y)),
+                    )
+                    for x1, y1, x2, y2 in ctx.detected_panels
+                ]
+
         if not raw_regions:
             logger.info("[Translate from Boxes] Saved JSON has 0 boxes; skipping OCR/translation/rendering.")
             ctx.text_regions = []
@@ -3757,6 +3777,10 @@ class MangaTranslator:
             world_lines, is_custom_box = resolve_saved_region_world_lines(raw_region)
             if world_lines is None or len(world_lines) == 0:
                 continue
+            if scale_x != 1.0 or scale_y != 1.0:
+                world_lines = world_lines.copy()
+                world_lines[..., 0] *= scale_x
+                world_lines[..., 1] *= scale_y
 
             preset_text = str(raw_region.get("text") or "").replace("\\n", "\n").strip()
             spec_idx = len(box_specs)
@@ -3779,6 +3803,11 @@ class MangaTranslator:
                 saved_fs = float(raw_region.get("font_size") or -1)
                 is_block = bool(is_custom_box or raw_region.get("is_block_box", False))
                 det_label = raw_region.get("det_label")
+                saved_sub_lines = (
+                    normalize_lines_array(raw_region.get("sub_lines"))
+                    if (not is_custom_box and is_block and len(world_lines) == 1)
+                    else None
+                )
 
                 for line_idx, poly in enumerate(world_lines):
                     pts_i = np.round(poly).astype(np.int64)
@@ -3786,13 +3815,30 @@ class MangaTranslator:
                     pts_i[:, 1] = np.clip(pts_i[:, 1], 0, max(img_h - 1, 0))
                     q = Quadrilateral(pts_i, "", prob)
                     if not is_custom_box and saved_fs > 0 and is_block:
-                        q.font_size = min(float(q.font_size), saved_fs)
+                        q.font_size = min(float(q.font_size), saved_fs * min(scale_x, scale_y))
                     if assigned_dir in ("h", "v"):
                         q.assigned_direction = assigned_dir
                         q.direction = assigned_dir
                     q.is_block_box = is_block
                     if isinstance(det_label, str) and det_label.strip():
                         q.det_label = det_label.strip().lower()
+                    if saved_sub_lines is not None and len(saved_sub_lines) >= 2:
+                        sub_quads = []
+                        for sub_poly in saved_sub_lines:
+                            sp = sub_poly.copy()
+                            if scale_x != 1.0 or scale_y != 1.0:
+                                sp[:, 0] *= scale_x
+                                sp[:, 1] *= scale_y
+                            sp_i = np.round(sp).astype(np.int64)
+                            sp_i[:, 0] = np.clip(sp_i[:, 0], 0, max(img_w - 1, 0))
+                            sp_i[:, 1] = np.clip(sp_i[:, 1], 0, max(img_h - 1, 0))
+                            sq = Quadrilateral(sp_i, "", prob)
+                            if assigned_dir in ("h", "v"):
+                                sq.assigned_direction = assigned_dir
+                                sq.direction = assigned_dir
+                            sub_quads.append(sq)
+                        if len(sub_quads) >= 2:
+                            q.sub_textlines = sub_quads
                     q._owner_region_idx = spec_idx
                     q._owner_line_idx = line_idx
                     ocr_textlines.append(q)
@@ -3910,7 +3956,9 @@ class MangaTranslator:
                 bg_color = tuple(config.render.font_color_bg)
 
             saved_font = str(raw.get("font_family") or "").strip()
-            if from_detect_only and saved_font == default_global_font:
+            if saved_font == default_global_font and (
+                from_detect_only or not str(raw.get("translation") or "").strip()
+            ):
                 saved_font = ""
 
             saved_angle = float(raw.get("angle") or 0.0)
@@ -3954,8 +4002,11 @@ class MangaTranslator:
                 detected_direction=raw.get("detected_direction"),
                 det_label=raw.get("det_label"),
             )
-            region.text = (region.text or "").strip()
-            region.text_raw = region.text
+            cleaned_text = (region.text or "").strip()
+            if not preset_text and cleaned_text:
+                cleaned_text = self._clean_unpaired_brackets(cleaned_text).strip()
+            region.text = cleaned_text
+            region.text_raw = cleaned_text
             region._is_custom_box = is_custom_box
 
             if not region.text:

@@ -538,3 +538,75 @@ def test_translate_from_boxes_runs_text_color_before_fallback_mask_seeding(tmp_p
     # After preprocess finishes, mask_raw IS seeded for inpainting refinement.
     assert ctx.mask_raw is not None
     assert np.count_nonzero(ctx.mask_raw[40:120, 40:140]) > 500
+
+
+def test_translate_from_boxes_restores_block_sub_lines_and_rescales_coordinates(tmp_path):
+    # Saved JSON was detected at 100x100, then resumed at 200x200 (2x scale change).
+    img_path = tmp_path / "rescaled.png"
+    Image.fromarray(np.full((200, 200, 3), 255, dtype=np.uint8)).save(img_path)
+
+    sub1 = _make_rect_pts(10, 10, 25, 45).tolist()
+    sub2 = _make_rect_pts(26, 10, 40, 45).tolist()
+    json_path = Path(get_json_path(str(img_path), create_dir=True))
+    json_path.write_text(
+        json.dumps(
+            {
+                str(img_path): {
+                    "detect_only": True,
+                    "original_width": 100,
+                    "original_height": 100,
+                    "detect_panels": [[0, 0, 100, 100]],
+                    "regions": [
+                        {
+                            "lines": [_make_rect_pts(10, 10, 40, 45).tolist()],
+                            "center": [25.0, 27.5],
+                            "angle": 0.0,
+                            "is_block_box": True,
+                            "sub_lines": [sub1, sub2],
+                            "text": "",
+                            "translation": "",
+                        }
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen_sub_counts = []
+    seen_pts = []
+
+    async def spy_ocr(self, config, ctx):
+        for tl in ctx.textlines:
+            seen_sub_counts.append(len(getattr(tl, "sub_textlines", None) or []))
+            seen_pts.append(np.asarray(tl.pts, dtype=np.float64).copy())
+            tl.text = "（テスト"  # Unpaired bracket should be cleaned
+            tl.prob = 0.98
+        return ctx.textlines
+
+    async def fake_color(self, config, ctx):
+        for tl in ctx.textlines:
+            tl.fg_r, tl.fg_g, tl.fg_b = 0, 0, 0
+            tl.bg_r, tl.bg_g, tl.bg_b = 255, 255, 255
+        return ctx.textlines
+
+    translator = MangaTranslator(params={"translate_from_boxes": True, "use_gpu": False})
+    cfg = Config()
+    cfg.ocr.ocr = Ocr.ocr48px
+    img = Image.open(img_path)
+    img.name = str(img_path)
+    try:
+        with patch.object(MangaTranslator, "_run_ocr", spy_ocr), patch.object(
+            MangaTranslator, "_run_text_color", fake_color
+        ):
+            ctx = asyncio.run(translator._translate_until_translation(img, cfg))
+    finally:
+        img.close()
+
+    assert seen_sub_counts == [2]
+    # Box rescaled 2x from [10..40, 10..45] to [20..80, 20..90]
+    assert np.allclose(seen_pts[0], _make_rect_pts(20, 20, 80, 90), atol=1.0)
+    assert ctx.detected_panels == [(0, 0, 200, 200)]
+    assert len(ctx.text_regions) == 1
+    # Unpaired opening bracket removed consistently with standard _run_textline_merge
+    assert ctx.text_regions[0].text == "テスト"

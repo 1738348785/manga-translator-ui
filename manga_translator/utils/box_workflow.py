@@ -432,4 +432,6 @@ def load_detected_boxes_payload(image_path: str) -> Optional[dict]:
         "detect_only": bool(meta.get("detect_only", False)),
         "upscale_ratio": meta.get("upscale_ratio"),
         "colorizer": meta.get("colorizer"),
+        "original_width": meta.get("original_width"),
+        "original_height": meta.get("original_height"),
     }
