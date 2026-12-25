@@ -641,10 +641,14 @@ class EditorControllerDocumentService:
 
         current_source = self.model.get_source_image_path()
         loading_source = getattr(self, "_loading_source_path", None)
+        can_auto_reload_current = (
+            not self.model.get_regions()
+            or self._is_untranslated_detection_draft()
+        )
         if (
             current_source
             and self._prefetch_key(current_source) == key
-            and not self.model.get_regions()
+            and can_auto_reload_current
             and not self.controller.export_service.has_unsaved_changes()
         ):
             self.do_load_image(current_source)

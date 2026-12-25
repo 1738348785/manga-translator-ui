@@ -432,3 +432,57 @@ def test_with_file_translated_does_not_mutate_original_snapshot(tmp_path):
         == str(source_path)
     )
 
+
+def test_editor_on_file_translated_auto_reloads_clean_detect_only_draft(tmp_path):
+    page1 = str(tmp_path / "001.png")
+
+    def _make_doc_service(*, detect_only: bool, regions: list[dict], unsaved: bool, mask=None):
+        doc_service = EditorControllerDocumentService.__new__(
+            EditorControllerDocumentService
+        )
+        doc_service._is_shutdown = False
+        doc_service._prefetch_lock = threading.RLock()
+        doc_service._prefetch_generation = 1
+        doc_service._prefetched_documents = {}
+        doc_service._prefetch_key_versions = {}
+        doc_service._prefetched_document_versions = {}
+        doc_service._desired_prefetch_keys = set()
+        doc_service._loading_source_path = None
+        doc_service._prefetch_executor = SimpleNamespace(submit=lambda *_a, **_kw: None)
+        reloaded = []
+        doc_service.do_load_image = lambda path: reloaded.append(path)
+        doc_service.controller = SimpleNamespace(
+            model=SimpleNamespace(
+                get_source_image_path=lambda: page1,
+                get_regions=lambda: regions,
+                get_refined_mask=lambda: mask,
+                get_raw_mask=lambda: mask,
+                is_detect_only=lambda: detect_only,
+            ),
+            export_service=SimpleNamespace(has_unsaved_changes=lambda: unsaved),
+        )
+        return doc_service, reloaded
+
+    # 1) Clean detect-only draft with detected boxes should auto-reload when translation finishes
+    draft_regions = [{"text": "", "translation": "", "lines": [[[0, 0], [10, 0], [10, 10], [0, 10]]]}]
+    svc_clean, reloaded_clean = _make_doc_service(
+        detect_only=True, regions=draft_regions, unsaved=False
+    )
+    svc_clean.on_file_translated(page1)
+    assert reloaded_clean == [page1]
+
+    # 2) Detect-only draft with unsaved box edits must NOT reload and wipe user work
+    svc_dirty, reloaded_dirty = _make_doc_service(
+        detect_only=True, regions=draft_regions, unsaved=True
+    )
+    svc_dirty.on_file_translated(page1)
+    assert reloaded_dirty == []
+
+    # 3) Already-translated page (detect_only=False with regions) keeps existing no-reload behavior
+    translated_regions = [{"text": "こんにちは", "translation": "你好"}]
+    svc_translated, reloaded_translated = _make_doc_service(
+        detect_only=False, regions=translated_regions, unsaved=False
+    )
+    svc_translated.on_file_translated(page1)
+    assert reloaded_translated == []
+
