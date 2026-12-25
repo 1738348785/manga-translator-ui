@@ -351,10 +351,10 @@ class EditorControllerDocumentService:
         """判断当前文档是否处于“仅检测修框草稿”状态（无蒙版、无译文）。
 
         该状态下切图只保存工程 JSON，不自动导出未翻译生肉图片。
+        使用加载快照缓存的 detect_only 标记，避免切图主线程读磁盘 JSON。
         """
         try:
-            source_path = self.model.get_source_image_path()
-            if not source_path:
+            if not getattr(self.model, "is_detect_only", lambda: False)():
                 return False
             mask = self.model.get_refined_mask()
             if mask is None:
@@ -367,17 +367,7 @@ class EditorControllerDocumentService:
                 for r in regions
             ):
                 return False
-            json_path = find_json_path(source_path)
-            if not json_path or not os.path.exists(json_path):
-                return False
-            import json as _json
-
-            with open(json_path, "r", encoding="utf-8") as f:
-                data = _json.load(f)
-            if not isinstance(data, dict) or not data:
-                return False
-            image_data = next(iter(data.values()))
-            return isinstance(image_data, dict) and bool(image_data.get("detect_only"))
+            return True
         except Exception:
             return False
 
