@@ -624,3 +624,85 @@ def test_translate_from_boxes_restores_block_sub_lines_and_rescales_coordinates(
     assert len(ctx.text_regions) == 1
     # Unpaired opening bracket removed consistently with standard _run_textline_merge
     assert ctx.text_regions[0].text == "テスト"
+
+
+def test_translate_from_boxes_preserves_block_font_size_cap_on_resized_box(tmp_path):
+    img_path = tmp_path / "resized_block.png"
+    Image.fromarray(np.full((240, 240, 3), 255, dtype=np.uint8)).save(img_path)
+
+    # Box 0: detected multi-column block box (saved font_size=16) resized slightly in editor.
+    # Box 1: brand-new user-drawn box (no is_block_box, editor default font_size=24) spanning 80x100.
+    json_path = Path(get_json_path(str(img_path), create_dir=True))
+    json_path.write_text(
+        json.dumps(
+            {
+                str(img_path): {
+                    "detect_only": True,
+                    "original_width": 240,
+                    "original_height": 240,
+                    "regions": [
+                        {
+                            "lines": [_make_rect_pts(20, 20, 82, 91).tolist()],
+                            "center": [47.0, 55.0],
+                            "angle": 0.0,
+                            "has_custom_white_frame": True,
+                            "white_frame_rect_local": [-27.0, -35.0, 27.0, 35.0],
+                            "is_block_box": True,
+                            "font_size": 16,
+                            "text": "",
+                            "translation": "",
+                        },
+                        {
+                            "lines": [_make_rect_pts(120, 20, 200, 120).tolist()],
+                            "center": [160.0, 70.0],
+                            "angle": 0.0,
+                            "has_custom_white_frame": True,
+                            "white_frame_rect_local": [-40.0, -50.0, 40.0, 50.0],
+                            "font_size": 24,
+                            "text": "",
+                            "translation": "",
+                        },
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen_color_font_sizes = {}
+
+    async def fake_ocr(self, config, ctx):
+        for tl in ctx.textlines:
+            cx = float(np.mean(tl.pts[:, 0]))
+            tl.text = "小さなセリフ" if cx < 100 else "大きなタイトル"
+            tl.prob = 0.99
+        return ctx.textlines
+
+    async def spy_color(self, config, ctx):
+        for tl in ctx.textlines:
+            seen_color_font_sizes[tl.text] = float(tl.font_size)
+            tl.fg_r, tl.fg_g, tl.fg_b = 15, 15, 15
+            tl.bg_r, tl.bg_g, tl.bg_b = 255, 255, 255
+        return ctx.textlines
+
+    translator = MangaTranslator(params={"translate_from_boxes": True, "use_gpu": False})
+    cfg = Config()
+    cfg.ocr.ocr = Ocr.mocr
+    img = Image.open(img_path)
+    img.name = str(img_path)
+    try:
+        with patch.object(MangaTranslator, "_run_ocr", fake_ocr), patch.object(
+            MangaTranslator, "_run_text_color", spy_color
+        ):
+            ctx = asyncio.run(translator._translate_until_translation(img, cfg))
+    finally:
+        img.close()
+
+    # Resized detected block box keeps its single-glyph font_size cap (16, not box width 54).
+    assert seen_color_font_sizes["小さなセリフ"] == pytest.approx(16.0)
+    # Brand-new user-drawn box (not is_block_box) is NOT capped to the editor default 24.
+    assert seen_color_font_sizes["大きなタイトル"] == pytest.approx(80.0)
+
+    by_text = {r.text: r.font_size for r in ctx.text_regions}
+    assert by_text["小さなセリフ"] == 16
+    assert by_text["大きなタイトル"] == 80

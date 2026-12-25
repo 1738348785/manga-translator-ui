@@ -3801,7 +3801,8 @@ class MangaTranslator:
                 elif raw_dir in ("h", "horizontal"):
                     assigned_dir = "h"
                 saved_fs = float(raw_region.get("font_size") or -1)
-                is_block = bool(is_custom_box or raw_region.get("is_block_box", False))
+                raw_is_block = bool(raw_region.get("is_block_box", False))
+                is_block = bool(is_custom_box or raw_is_block)
                 det_label = raw_region.get("det_label")
                 saved_sub_lines = (
                     normalize_lines_array(raw_region.get("sub_lines"))
@@ -3814,7 +3815,7 @@ class MangaTranslator:
                     pts_i[:, 0] = np.clip(pts_i[:, 0], 0, max(img_w - 1, 0))
                     pts_i[:, 1] = np.clip(pts_i[:, 1], 0, max(img_h - 1, 0))
                     q = Quadrilateral(pts_i, "", prob)
-                    if not is_custom_box and saved_fs > 0 and is_block:
+                    if saved_fs > 0 and raw_is_block:
                         q.font_size = min(float(q.font_size), saved_fs * min(scale_x, scale_y))
                     if assigned_dir in ("h", "v"):
                         q.assigned_direction = assigned_dir
@@ -3919,8 +3920,11 @@ class MangaTranslator:
                 )
                 prob = float(raw.get("prob", 1.0) or 1.0)
                 raw_fs = float(raw.get("font_size") or -1)
+                raw_is_block = bool(raw.get("is_block_box", False))
                 if raw_fs <= 0 or is_custom_box:
                     est_fs = float(np.mean([Quadrilateral(np.round(p).astype(np.int64), "", 1.0).font_size for p in world_lines]))
+                    if raw_fs > 0 and raw_is_block:
+                        est_fs = min(est_fs, raw_fs * min(scale_x, scale_y))
                     font_size = max(int(round(est_fs)), 12)
                 else:
                     font_size = int(round(raw_fs))
@@ -3945,10 +3949,14 @@ class MangaTranslator:
                     int(round(sum(int(getattr(tl, 'bg_b', 255)) * w for tl, w in zip(matched_tls, weights)) / w_sum)),
                 )
                 raw_fs = float(raw.get("font_size") or -1)
+                raw_is_block = bool(raw.get("is_block_box", False))
                 if raw_fs > 0 and not is_custom_box:
                     font_size = int(round(raw_fs))
                 else:
-                    font_size = max(int(round(np.mean([float(getattr(tl, 'font_size', 20)) for tl in matched_tls]))), 12)
+                    est_fs = float(np.mean([float(getattr(tl, 'font_size', 20)) for tl in matched_tls]))
+                    if raw_fs > 0 and raw_is_block:
+                        est_fs = min(est_fs, raw_fs * min(scale_x, scale_y))
+                    font_size = max(int(round(est_fs)), 12)
 
             if config.render.font_color_fg:
                 fg_color = tuple(config.render.font_color_fg)
