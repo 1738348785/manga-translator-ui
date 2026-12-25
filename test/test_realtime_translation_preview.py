@@ -486,3 +486,44 @@ def test_editor_on_file_translated_auto_reloads_clean_detect_only_draft(tmp_path
     svc_translated.on_file_translated(page1)
     assert reloaded_translated == []
 
+
+def test_file_completed_payload_preserves_detect_only_flag_when_skipped(tmp_path):
+    from desktop_qt_ui.app_logic import TranslationWorker
+
+    source_file = tmp_path / "page1.png"
+    output_file = tmp_path / "out" / "page1.png"
+    json_dir = tmp_path / "manga_translator_work" / "json"
+    json_dir.mkdir(parents=True)
+    output_file.parent.mkdir(parents=True)
+    Image.new("RGB", (8, 8), "white").save(source_file)
+    Image.new("RGB", (8, 8), "green").save(output_file)
+    json_file = json_dir / "page1_translations.json"
+    json_file.write_text(
+        json.dumps({str(source_file): {"detect_only": True, "regions": []}}),
+        encoding="utf-8",
+    )
+
+    worker = TranslationWorker.__new__(TranslationWorker)
+    worker._is_running = True
+
+    skipped_ctx = Context(
+        image_name=str(source_file),
+        output_path=str(output_file),
+        success=True,
+        skipped=True,
+        skip_reason="existing_output",
+    )
+    payload = worker._build_file_completed_payload(skipped_ctx)
+    assert payload is not None
+    assert payload["skipped"] is True
+    assert payload["detect_only"] is True
+
+    # Once JSON is a full translation, a skipped context reports detect_only=False
+    json_file.write_text(
+        json.dumps({str(source_file): {"regions": [{"translation": "你好"}]}}),
+        encoding="utf-8",
+    )
+    payload_translated = worker._build_file_completed_payload(skipped_ctx)
+    assert payload_translated is not None
+    assert payload_translated["detect_only"] is False
+
