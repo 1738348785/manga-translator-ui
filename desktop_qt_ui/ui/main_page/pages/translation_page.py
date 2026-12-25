@@ -126,6 +126,8 @@ def create_translation_page(self) -> QWidget:
         self._t("Upscale Only"),
         self._t("Inpaint Only"),
         self._t("Replace Translation"),
+        self._t("Detect Only"),
+        self._t("Translate from Existing Boxes"),
     ])
     task_layout.addWidget(self.workflow_mode_combo, 2, 1, 1, 2)
     self.workflow_mode_hint_label = CaptionLabel(

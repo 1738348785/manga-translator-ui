@@ -1,0 +1,379 @@
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import cv2
+import numpy as np
+import pytest
+from PIL import Image
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DESKTOP_ROOT = REPO_ROOT / "desktop_qt_ui"
+for p in (str(REPO_ROOT), str(DESKTOP_ROOT)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from manga_translator.config import Config, Ocr, Translator
+from manga_translator.manga_translator import MangaTranslator
+from manga_translator.mask_refinement.text_mask_utils import _complete_mask_core
+from manga_translator.utils import Quadrilateral, TextBlock
+from manga_translator.utils.batch_skip import plan_batch_inputs
+from manga_translator.utils.box_workflow import (
+    ensure_mask_raw_covers_regions,
+    load_detected_boxes_payload,
+    resolve_saved_region_world_lines,
+)
+from manga_translator.utils.path_manager import get_json_path
+
+
+def _make_rect_pts(x0: float, y0: float, x1: float, y1: float) -> np.ndarray:
+    return np.array(
+        [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+        dtype=np.float64,
+    )
+
+
+def test_resolve_saved_region_world_lines_roundtrip_and_custom_box():
+    # 1. Rotated box serialized via TextBlock.to_dict() should restore accurately.
+    world_rect = _make_rect_pts(100.0, 120.0, 180.0, 240.0)
+    center = np.mean(world_rect, axis=0)
+    angle = 22.5
+    rad = np.deg2rad(angle)
+    rot_mat = np.array([[np.cos(rad), -np.sin(rad)], [np.sin(rad), np.cos(rad)]])
+    rotated_world = ((world_rect - center) @ rot_mat.T) + center
+
+    tb = TextBlock(lines=[rotated_world], texts=["テスト"], angle=angle)
+    serialized = tb.to_dict()
+
+    restored, is_custom = resolve_saved_region_world_lines(serialized)
+    assert is_custom is False
+    assert restored is not None
+    assert restored.shape == (1, 4, 2)
+    assert np.allclose(restored[0], rotated_world, atol=1e-2)
+
+    # 2. Editor alignment center shift without touching lines should shift world lines.
+    shifted = dict(serialized)
+    shifted["center"] = [serialized["center"][0] + 35.0, serialized["center"][1] - 15.0]
+    restored_shifted, is_custom_shifted = resolve_saved_region_world_lines(shifted)
+    assert is_custom_shifted is False
+    assert np.allclose(restored_shifted[0], rotated_world + np.array([35.0, -15.0]), atol=1e-2)
+
+    # 3. User-edited custom white frame takes precedence over stale lines.
+    edited = {
+        "lines": [world_rect.tolist()],
+        "center": [300.0, 400.0],
+        "angle": 0.0,
+        "has_custom_white_frame": True,
+        "white_frame_rect_local": [-40.0, -60.0, 40.0, 60.0],
+    }
+    custom_world, is_custom = resolve_saved_region_world_lines(edited)
+    assert is_custom is True
+    assert custom_world is not None
+    assert custom_world.shape == (1, 4, 2)
+    assert np.allclose(
+        custom_world[0],
+        np.array([[260.0, 340.0], [340.0, 340.0], [340.0, 460.0], [260.0, 460.0]]),
+        atol=1e-3,
+    )
+
+
+def test_ensure_mask_raw_covers_user_added_box_and_drops_deleted_box_in_refinement():
+    img = np.full((300, 300, 3), 255, dtype=np.uint8)
+    # Draw dark fake text strokes inside box A (kept) and box B (deleted), plus box C (user-added, missed by detector).
+    cv2.rectangle(img, (28, 28), (72, 72), (10, 10, 10), -1)
+    cv2.rectangle(img, (218, 28), (262, 72), (10, 10, 10), -1)
+    cv2.rectangle(img, (128, 178), (172, 222), (10, 10, 10), -1)
+
+    # Detector produced strokes only for box A and box B (box C was missed).
+    detect_mask_raw = np.zeros((300, 300), dtype=np.uint8)
+    cv2.rectangle(detect_mask_raw, (30, 30), (70, 70), 255, -1)
+    cv2.rectangle(detect_mask_raw, (220, 30), (260, 70), 255, -1)
+
+    box_a = TextBlock(lines=[_make_rect_pts(20, 20, 80, 80)], texts=["A"])
+    box_c_added = TextBlock(lines=[_make_rect_pts(120, 170, 180, 230)], texts=["C"])
+
+    seeded = ensure_mask_raw_covers_regions(detect_mask_raw, (300, 300), [box_a, box_c_added])
+    # Box A preserves exact detector strokes; box C receives inset fallback pixels.
+    assert np.count_nonzero(seeded[20:80, 20:80]) == np.count_nonzero(detect_mask_raw[20:80, 20:80])
+    assert np.count_nonzero(seeded[170:230, 120:180]) > 100
+
+    # Refine mask using only kept box A + user-added box C (box B was deleted by user).
+    tls = [
+        Quadrilateral(box_a.lines[0].astype(np.int64), "A", 1.0),
+        Quadrilateral(box_c_added.lines[0].astype(np.int64), "C", 1.0),
+    ]
+    refined = _complete_mask_core(img, seeded.copy(), tls, show_progress=False)
+    assert refined is not None
+    # Kept box A and newly added box C both receive refined mask pixels.
+    assert np.count_nonzero(refined[20:80, 20:80]) > 100
+    assert np.count_nonzero(refined[170:230, 120:180]) > 100
+    # Deleted false-positive box B receives ZERO mask pixels (art untouched!).
+    assert np.count_nonzero(refined[20:80, 210:270]) == 0
+
+
+def test_detect_only_editor_save_and_translate_from_boxes_end_to_end(tmp_path):
+    img_path = tmp_path / "page_01.png"
+    img_arr = np.full((320, 320, 3), 255, dtype=np.uint8)
+    # Bubble box A (inside bubble) & outside box C (missed initially) & false positive box B (to be deleted).
+    cv2.rectangle(img_arr, (30, 30), (110, 110), (20, 20, 20), 3)
+    cv2.rectangle(img_arr, (200, 30), (280, 110), (20, 20, 20), 3)
+    cv2.rectangle(img_arr, (40, 200), (120, 270), (20, 20, 20), 3)
+    Image.fromarray(img_arr).save(img_path)
+
+    # --- Phase 1: Detect Only ---
+    detect_mask = np.zeros((320, 320), dtype=np.uint8)
+    cv2.rectangle(detect_mask, (35, 35), (105, 105), 255, -1)
+    cv2.rectangle(detect_mask, (205, 35), (275, 105), 255, -1)
+
+    bubble_mask = np.zeros((320, 320), dtype=np.uint8)
+    cv2.rectangle(bubble_mask, (15, 15), (135, 135), 255, -1)  # Only box A is inside a bubble.
+    panels = [(0, 0, 320, 320)]
+
+    tl_a = Quadrilateral(_make_rect_pts(30, 30, 110, 110).astype(np.int64), "", 0.95)
+    tl_b = Quadrilateral(_make_rect_pts(200, 30, 280, 110).astype(np.int64), "", 0.92)
+
+    async def fake_run_detection(self, config, ctx):
+        ctx.bubble_mask = bubble_mask.copy()
+        ctx.detected_panels = list(panels)
+        return [tl_a, tl_b], detect_mask.copy(), None
+
+    async def fake_merge(textlines, width, height, config, **kwargs):
+        return [
+            TextBlock(lines=[tl.pts], texts=[tl.text], font_size=24, angle=0.0, prob=tl.prob)
+            for tl in textlines
+        ]
+
+    cfg = Config()
+    cfg.translator.translator = Translator.openai_hq  # Verify detect_only still skips HQ translation!
+    cfg.ocr.ocr = Ocr.mocr
+    cfg.render.font_family = "MainFont"
+    cfg.render.outside_bubble_font_family = "OutsideFont"
+
+    detect_translator = MangaTranslator(
+        params={"detect_only": True, "save_text": True, "use_gpu": False}
+    )
+
+    with patch.object(MangaTranslator, "_run_detection", fake_run_detection), patch(
+        "manga_translator.manga_translator.dispatch_textline_merge", fake_merge
+    ), patch.object(
+        MangaTranslator, "_run_ocr", new_callable=AsyncMock
+    ) as mock_ocr, patch.object(
+        MangaTranslator, "_batch_translate_contexts", new_callable=AsyncMock
+    ) as mock_trans:
+        detect_results = asyncio.run(
+            detect_translator.translate_batch(
+                [(str(img_path), cfg)],
+                save_info={"output_folder": str(tmp_path / "out"), "overwrite": True},
+            )
+        )
+
+    assert len(detect_results) == 1
+    assert detect_results[0].success is True
+    assert os.path.normpath(detect_results[0].output_path) == os.path.normpath(str(img_path))
+    mock_ocr.assert_not_awaited()
+    mock_trans.assert_not_awaited()
+
+    json_path = Path(get_json_path(str(img_path), create_dir=False))
+    assert json_path.exists()
+    raw_json = json.loads(json_path.read_text(encoding="utf-8"))
+    image_entry = next(iter(raw_json.values()))
+    assert image_entry["detect_only"] is True
+    assert "mask_raw" not in image_entry
+    assert image_entry.get("detect_mask_raw")
+    assert image_entry.get("detect_bubble_mask")
+    assert image_entry.get("detect_panels") == [[0, 0, 320, 320]]
+    assert len(image_entry["regions"]) == 2
+    assert all(r["text"] == "" and r["translation"] == "" and r["font_family"] == "" for r in image_entry["regions"])
+
+    # Verify batch_skip skips already-detected image when overwrite=False.
+    skip_plan = plan_batch_inputs(
+        detect_translator,
+        [(str(img_path), cfg)],
+        {"output_folder": str(tmp_path / "out"), "overwrite": False},
+    )
+    assert skip_plan.skipped_count == 1
+    assert skip_plan.skipped_contexts[0].skip_reason == "existing_detected_json"
+
+    # --- Phase 2: Simulate Editor Review (delete box B, add box C outside bubble) ---
+    from desktop_qt_ui.services.export_service import ExportService
+
+    kept_regions = [
+        r for r in image_entry["regions"] if r["center"][0] < 150.0
+    ]
+    assert len(kept_regions) == 1
+    added_region = {
+        "text": "",
+        "texts": [""],
+        "translation": "",
+        "translation_raw": "",
+        "lines": [_make_rect_pts(40, 200, 120, 270).tolist()],
+        "center": [80.0, 235.0],
+        "angle": 0.0,
+        "has_custom_white_frame": True,
+        "white_frame_rect_local": [-40.0, -35.0, 40.0, 35.0],
+        "font_family": "MainFont",
+        "font_size": 24,
+        "direction": "vertical",
+    }
+    ExportService().save_editor_project(
+        str(img_path),
+        kept_regions + [added_region],
+        mask=None,
+        config={"render": {"font_family": "MainFont"}},
+    )
+
+    edited_payload = load_detected_boxes_payload(str(img_path))
+    assert edited_payload is not None
+    assert edited_payload["detect_only"] is True
+    assert edited_payload["detect_mask_raw"] is not None
+    assert edited_payload["detect_bubble_mask"] is not None
+    assert edited_payload["detect_panels"] == [(0, 0, 320, 320)]
+    assert len(edited_payload["regions"]) == 2
+
+    # --- Phase 3: Translate from Existing Boxes (skip detection, reuse masks + bubble_mask) ---
+    resume_translator = MangaTranslator(
+        params={"translate_from_boxes": True, "save_text": True, "use_gpu": False}
+    )
+    cfg_resume = Config()
+    cfg_resume.translator.translator = Translator.openai
+    cfg_resume.ocr.ocr = Ocr.mocr
+    cfg_resume.render.font_family = "MainFont"
+    cfg_resume.render.outside_bubble_font_family = "OutsideFont"
+
+    ocr_seen_centers = []
+
+    async def fake_run_ocr(self, config, ctx):
+        for tl in ctx.textlines:
+            c = np.mean(tl.pts, axis=0)
+            ocr_seen_centers.append((float(c[0]), float(c[1])))
+            tl.text = "こんにちは" if c[1] < 150 else "わくわく"
+            tl.prob = 0.99
+        return ctx.textlines
+
+    async def fake_run_text_color(self, config, ctx):
+        for tl in ctx.textlines:
+            tl.fg_r, tl.fg_g, tl.fg_b = 10, 10, 10
+            tl.bg_r, tl.bg_g, tl.bg_b = 255, 255, 255
+        return ctx.textlines
+
+    async def fake_batch_translate(self, preprocessed, batch_size):
+        for ctx, _ in preprocessed:
+            for r in ctx.text_regions:
+                r.translation = "你好" if r.text == "こんにちは" else "好期待"
+        return preprocessed
+
+    async def fake_inpaint(self, config, ctx):
+        return ctx.img_rgb.copy()
+
+    async def fake_render(self, config, ctx, **kwargs):
+        self._assign_default_region_fonts(config, ctx)
+        return ctx.img_inpainted.copy()
+
+    out_dir = tmp_path / "out"
+    with patch.object(
+        MangaTranslator, "_run_detection", new_callable=AsyncMock
+    ) as mock_detect, patch.object(
+        MangaTranslator, "_run_ocr", fake_run_ocr
+    ), patch.object(
+        MangaTranslator, "_run_text_color", fake_run_text_color
+    ), patch.object(
+        MangaTranslator, "_batch_translate_contexts", fake_batch_translate
+    ), patch.object(
+        MangaTranslator, "_run_inpainting", fake_inpaint
+    ), patch.object(
+        MangaTranslator, "_run_text_rendering", fake_render
+    ):
+        resume_results = asyncio.run(
+            resume_translator.translate_batch(
+                [(str(img_path), cfg_resume)],
+                save_info={"output_folder": str(out_dir), "overwrite": True},
+            )
+        )
+
+    # Detection must NOT be called at all.
+    mock_detect.assert_not_awaited()
+    assert len(resume_results) == 1
+    res_ctx = resume_results[0]
+    assert res_ctx.success is True
+    # Only the 2 surviving/added boxes went to OCR (deleted box B around x=240 never touched).
+    assert len(ocr_seen_centers) == 2
+    assert all(cx < 150.0 for cx, _ in ocr_seen_centers)
+    # Bubble mask was reused so box A gets MainFont and user-added box C (outside bubble) gets OutsideFont!
+    fonts_by_text = {r.text: r.font_family for r in res_ctx.text_regions}
+    assert fonts_by_text == {"こんにちは": "MainFont", "わくわく": "OutsideFont"}
+    # Final JSON upgraded out of detect_only into normal translated JSON.
+    final_json = json.loads(json_path.read_text(encoding="utf-8"))
+    final_entry = next(iter(final_json.values()))
+    assert "detect_only" not in final_entry
+    assert len(final_entry["regions"]) == 2
+    assert (out_dir / "page_01.png").exists()
+
+
+def test_editor_detection_draft_blocks_auto_export_on_switch(tmp_path):
+    from desktop_qt_ui.editor.controller_document_service import (
+        EditorControllerDocumentService,
+    )
+
+    img_path = tmp_path / "draft_01.png"
+    Image.fromarray(np.full((64, 64, 3), 255, dtype=np.uint8)).save(img_path)
+    json_path = Path(get_json_path(str(img_path), create_dir=True))
+    json_path.write_text(
+        json.dumps(
+            {
+                str(img_path): {
+                    "detect_only": True,
+                    "regions": [
+                        {
+                            "lines": [_make_rect_pts(5, 5, 30, 30).tolist()],
+                            "text": "",
+                            "translation": "",
+                        }
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    fake_model = SimpleNamespace(
+        get_source_image_path=lambda: str(img_path),
+        get_refined_mask=lambda: None,
+        get_raw_mask=lambda: None,
+        get_regions=lambda: [{"text": "", "translation": ""}],
+    )
+    fake_controller = SimpleNamespace(model=fake_model)
+    svc = EditorControllerDocumentService.__new__(EditorControllerDocumentService)
+    svc.controller = fake_controller
+
+    assert svc._is_untranslated_detection_draft() is True
+
+    # Once a region has a translation, it is no longer a pure detection draft.
+    fake_model.get_regions = lambda: [{"text": "a", "translation": "译"}]
+    assert svc._is_untranslated_detection_draft() is False
+
+
+def test_main_window_prompts_editor_for_detect_only_and_translate_from_boxes():
+    from desktop_qt_ui.ui.main_window import MainWindow
+
+    for flag in ("detect_only", "translate_from_boxes"):
+        cli = SimpleNamespace(
+            replace_translation=False,
+            load_text=False,
+            detect_only=(flag == "detect_only"),
+            translate_from_boxes=(flag == "translate_from_boxes"),
+            translate_json_only=False,
+            template=False,
+            generate_and_export=False,
+            colorize_only=False,
+            upscale_only=False,
+            inpaint_only=False,
+        )
+        dummy = SimpleNamespace(
+            config_service=SimpleNamespace(get_config=lambda: SimpleNamespace(cli=cli)),
+            logger=SimpleNamespace(warning=lambda *a, **kw: None),
+        )
+        assert MainWindow._should_prompt_open_results_in_editor(dummy) is True

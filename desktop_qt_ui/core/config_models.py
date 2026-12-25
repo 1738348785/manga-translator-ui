@@ -185,6 +185,8 @@ class CliSettings(BaseModel):
     colorize_only: bool = False
     upscale_only: bool = False  # 仅超分模式
     inpaint_only: bool = False  # 仅输出修复图片模式
+    detect_only: bool = False  # 仅检测文本框模式（输出检测框 JSON 供人工修正）
+    translate_from_boxes: bool = False  # 基于已有 JSON 文本框续跑（跳过检测）
     save_to_source_dir: bool = (
         False  # 输出到原图目录的 manga_translator_work/result 子目录
     )

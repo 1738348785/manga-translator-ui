@@ -225,6 +225,8 @@ _SKIPPED_SETTING_KEYS = frozenset({
     "cli.colorize_only",
     "cli.upscale_only",
     "cli.inpaint_only",
+    "cli.detect_only",
+    "cli.translate_from_boxes",
     "cli.replace_translation",
     "cli.replace_translation_mode",
     "upscale.realcugan_model",

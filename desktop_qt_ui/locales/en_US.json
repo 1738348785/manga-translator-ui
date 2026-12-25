@@ -1543,5 +1543,12 @@
   "api_test_error_sakura_base": "Please configure SAKURA_API_BASE first.",
   "api_test_error_unsupported": "This translator does not support API testing.",
   "Clear Selected": "Clear Selected",
-  "Search fonts…": "Search fonts…"
+  "Search fonts…": "Search fonts…",
+  "Detect Only": "Detect Only",
+  "Translate from Existing Boxes": "Translate from Existing Boxes",
+  "Start Detection": "Start Detection",
+  "Start Translation from Boxes": "Start Translation from Boxes",
+  "Tip: Only detect text boxes and save them to JSON without OCR, translation, inpainting or rendering. Review/edit boxes in Editor, then run 'Translate from Existing Boxes'.": "Tip: Only detect text boxes and save them to JSON without OCR, translation, inpainting or rendering. Review/edit boxes in Editor, then run 'Translate from Existing Boxes'.",
+  "Tip: Reads saved text boxes from existing JSON (skipping detection) and runs OCR, translation, inpainting and rendering.": "Tip: Reads saved text boxes from existing JSON (skipping detection) and runs OCR, translation, inpainting and rendering.",
+  "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?": "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?"
 }
