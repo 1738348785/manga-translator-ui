@@ -722,14 +722,22 @@ def _detect_enclosed_outlined(
                 if not is_enclosed_bubble_bg and local_bubble_u8 is not None:
                     bub_bool = local_bubble_u8 > 0
                     we_bool = whole_enclosed > 0
+                    we_in_bub = int(np.count_nonzero(we_bool & bub_bool))
                     bub_in_blk = bub_bool & inside
                     n_bub_in_blk = int(np.count_nonzero(bub_in_blk))
-                    if (
-                        int(np.count_nonzero(we_bool & bub_bool)) >= 0.70 * encl_area
-                        and n_bub_in_blk >= 24
-                        and int(np.count_nonzero(we_bool & bub_in_blk)) >= 0.60 * n_bub_in_blk
-                    ):
-                        is_enclosed_bubble_bg = True
+                    if we_in_bub >= 0.70 * encl_area and n_bub_in_blk >= 24:
+                        _, blbl_b, bstats_b, _ = cv2.connectedComponentsWithStats(
+                            local_bubble_u8, connectivity=8
+                        )
+                        hit_b = set(np.unique(blbl_b[we_bool & bub_bool]).tolist())
+                        hit_b.discard(0)
+                        touched_bub_area = sum(int(bstats_b[bi, cv2.CC_STAT_AREA]) for bi in hit_b)
+                        if (
+                            touched_bub_area > 0
+                            and we_in_bub >= 0.50 * touched_bub_area
+                            and int(np.count_nonzero(we_bool & bub_in_blk)) >= 0.60 * n_bub_in_blk
+                        ):
+                            is_enclosed_bubble_bg = True
                 if is_enclosed_bubble_bg:
                     continue
 
@@ -1158,11 +1166,15 @@ def estimate_text_color(
             # If `around_mask` spilled outside a small speech bubble onto
             # opposite-tone page art, polarity can flip and select the bubble's
             # own background (>68% of `block_u8`) as ink. Verify on the box's
-            # inner rim: if the selected tone also dominates the box border,
-            # it is the local paper rather than the text strokes.
+            # own interior and rim: the selected tone must dominate the rim
+            # while genuine opposite-tone strokes sit inside `poly_eroded`.
             poly_eroded = cv2.erode(poly_u8, np.ones((5, 5), dtype=np.uint8))
             poly_rim = (poly_u8 > 0) & (poly_eroded == 0)
-            if int(np.count_nonzero(poly_rim)) >= 16 and float(np.mean(ink_bool[poly_rim])) >= 0.65:
+            if (
+                int(np.count_nonzero(poly_rim)) >= 16
+                and float(np.mean(ink_bool[poly_rim])) >= 0.65
+                and int(np.count_nonzero((~ink_bool) & (poly_eroded > 0))) >= 14
+            ):
                 light_ink = not light_ink
                 ink_bool = ((gray >= thr) if light_ink else (gray < thr)) & (block_u8 > 0)
         ink_u8 = ink_bool.astype(np.uint8) * 255

@@ -253,24 +253,34 @@ def test_pixel_estimator_rejects_small_speech_bubble_enclosed_inversion():
         assert _max_diff(est.fg, (250, 250, 250)) <= 25
         assert _max_diff(est.bg, (15, 15, 15)) <= 25
 
-    # Genuine thick single white letter with thin black outline must stay outlined white-on-black.
+    # Genuine thick single white letter with thin black outline must stay outlined white-on-black,
+    # even with a tight page_mask inside a large bubble_mask.
     im_o = np.full((160, 160, 3), 250, dtype=np.uint8)
     g = np.zeros((160, 160), dtype=np.uint8)
-    cv2.putText(g, "B", (48, 108), cv2.FONT_HERSHEY_SIMPLEX, 1.8, 255, 10, cv2.LINE_AA)
+    cv2.putText(g, "B", (48, 110), cv2.FONT_HERSHEY_SIMPLEX, 1.8, 255, 12, cv2.LINE_AA)
     halo = cv2.dilate((g > 127).astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
     im_o[halo > 0] = (15, 15, 15)
     im_o[g > 127] = (250, 250, 250)
     ys, xs = np.nonzero(halo > 0)
     pts_o = np.array(
-        [[xs.min() - 4, ys.min() - 4], [xs.max() + 4, ys.min() - 4], [xs.max() + 4, ys.max() + 4], [xs.min() - 4, ys.max() + 4]],
+        [[xs.min(), ys.min()], [xs.max(), ys.min()], [xs.max(), ys.max()], [xs.min(), ys.max()]],
         dtype=np.int32,
     )
     bub_full = np.full((160, 160), 255, dtype=np.uint8)
-    for bm in (None, bub_full):
-        est_o = estimate_text_color(im_o, pts_o, bubble_mask=bm)
-        assert est_o.has_outline is True
-        assert _max_diff(est_o.fg, (250, 250, 250)) <= 20
-        assert _max_diff(est_o.bg, (15, 15, 15)) <= 20
+    for pm in (None, halo):
+        for bm in (None, bub_full):
+            est_o = estimate_text_color(im_o, pts_o, page_mask=pm, bubble_mask=bm)
+            assert est_o.has_outline is True
+            assert _max_diff(est_o.fg, (250, 250, 250)) <= 20
+            assert _max_diff(est_o.bg, (15, 15, 15)) <= 20
+
+    # Zero-padding tight box on a solid horizontal bar ("一"/"ー") must NOT flip polarity.
+    for bg_c, fg_c in (((252, 252, 252), (12, 12, 12)), ((12, 12, 12), (248, 248, 248))):
+        im_bar = np.full((160, 160, 3), bg_c, dtype=np.uint8)
+        cv2.rectangle(im_bar, (40, 68), (120, 92), fg_c, -1)
+        pts_bar = np.array([[40, 68], [120, 68], [120, 92], [40, 92]], dtype=np.int32)
+        est_bar = estimate_text_color(im_bar, pts_bar)
+        assert _max_diff(est_bar.fg, fg_c) <= 20
 
 
 def test_pixel_estimator_ignores_solid_colored_symbol_for_black_text():
