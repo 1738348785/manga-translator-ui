@@ -3805,12 +3805,18 @@ class MangaTranslator:
             await self._report_progress('skip-no-regions', True)
             return await self._revert_upscale(config, ctx)
 
-        # Seed mask_raw before text_color so pixel color extraction works on user-added boxes too.
-        prelim_regions = [
-            type("_LinesHolder", (), {"lines": spec["world_lines"]})()
-            for spec in box_specs
-        ]
-        ctx.mask_raw = ensure_mask_raw_covers_regions(base_mask_raw, (img_h, img_w), prelim_regions)
+        # Pass only the genuine detector stroke mask (never solid fallback blocks)
+        # into text_color so pixel color estimation keeps has_mask=False on newly
+        # drawn boxes and uses real strokes on original detected boxes.
+        if base_mask_raw is not None and getattr(base_mask_raw, "size", 0) > 0:
+            aligned_raw = np.asarray(base_mask_raw)
+            if aligned_raw.ndim == 3:
+                aligned_raw = aligned_raw[..., 0]
+            if aligned_raw.shape[:2] != (img_h, img_w):
+                aligned_raw = cv2.resize(aligned_raw, (img_w, img_h), interpolation=cv2.INTER_NEAREST)
+            ctx.mask_raw = np.where(aligned_raw > 0, np.uint8(255), np.uint8(0))
+        else:
+            ctx.mask_raw = None
 
         grouped_ocr: dict[int, List[Tuple[int, Quadrilateral]]] = {}
         if ocr_textlines:
@@ -3950,6 +3956,7 @@ class MangaTranslator:
             )
             region.text = (region.text or "").strip()
             region.text_raw = region.text
+            region._is_custom_box = is_custom_box
 
             if not region.text:
                 continue
