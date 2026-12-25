@@ -452,6 +452,15 @@ def test_file_catalog_distinguishes_untranslated_detected_and_translated(tmp_pat
     assert node_raw2.detect_only is False
     assert node_raw2.output_path is not None
 
+    # BatchEditPanel must exclude detect_only drafts from translated scope.
+    from desktop_qt_ui.ui.secondary_pages.batch_edit_panel import BatchEditPanel
+
+    panel_stub = SimpleNamespace(_json_by_file={}, _update_scope_label=lambda: None)
+    BatchEditPanel.set_catalog_snapshot(panel_stub, snapshot)
+    included_jsons = {os.path.normcase(os.path.abspath(p)) for p in panel_stub._json_by_file.values()}
+    assert os.path.normcase(os.path.abspath(str(done_json))) in included_jsons
+    assert os.path.normcase(os.path.abspath(str(det_json))) not in included_jsons
+
 
 def test_expanded_custom_box_seeds_uncovered_wing_while_preserving_original_strokes():
     img = np.full((240, 320, 3), 255, dtype=np.uint8)
