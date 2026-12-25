@@ -1550,5 +1550,6 @@
   "Start Translation from Boxes": "既存枠から翻訳開始",
   "Tip: Only detect text boxes and save them to JSON without OCR, translation, inpainting or rendering. Review/edit boxes in Editor, then run 'Translate from Existing Boxes'.": "ヒント：テキスト枠のみを検出して JSON に保存します（OCR・翻訳・修復・レンダリングは行いません）。エディターで枠を修正後、「既存枠から翻訳」を実行してください",
   "Tip: Reads saved text boxes from existing JSON (skipping detection) and runs OCR, translation, inpainting and rendering.": "ヒント：既存 JSON のテキスト枠を読み込み（検出をスキップ）、OCR・翻訳・修復・レンダリングを実行します",
-  "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?": "検出が完了しました（{count} 件のファイルを保存）。\n\nエディターで結果を開いて枠を確認・修正しますか？"
+  "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?": "検出が完了しました（{count} 件のファイルを保存）。\n\nエディターで結果を開いて枠を確認・修正しますか？",
+  "Detected": "検出済み"
 }

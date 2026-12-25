@@ -377,3 +377,72 @@ def test_main_window_prompts_editor_for_detect_only_and_translate_from_boxes():
             logger=SimpleNamespace(warning=lambda *a, **kw: None),
         )
         assert MainWindow._should_prompt_open_results_in_editor(dummy) is True
+
+
+def test_file_catalog_distinguishes_untranslated_detected_and_translated(tmp_path):
+    from desktop_qt_ui.services.file_list_data_service import (
+        _CatalogBuilder,
+        is_detect_only_json,
+    )
+
+    img_untranslated = tmp_path / "01_raw.png"
+    img_detected = tmp_path / "02_detected.png"
+    img_translated = tmp_path / "03_done.png"
+    for p in (img_untranslated, img_detected, img_translated):
+        Image.fromarray(np.full((32, 32, 3), 255, dtype=np.uint8)).save(p)
+
+    det_json = Path(get_json_path(str(img_detected), create_dir=True))
+    det_json.write_text(
+        json.dumps(
+            {
+                str(img_detected): {
+                    "detect_only": True,
+                    "regions": [],
+                    "detect_mask_raw": "A" * 20000,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    done_json = Path(get_json_path(str(img_translated), create_dir=True))
+    done_json.write_text(
+        json.dumps({str(img_translated): {"regions": [{"text": "a", "translation": "b"}]}}),
+        encoding="utf-8",
+    )
+
+    assert is_detect_only_json(str(det_json)) is True
+    assert is_detect_only_json(str(done_json)) is False
+
+    snapshot = _CatalogBuilder(1, [str(tmp_path)], (), (), None).build()
+    nodes_by_name = {}
+    for root in snapshot.roots:
+        for child in root.children:
+            nodes_by_name[os.path.basename(child.path)] = child
+
+    assert nodes_by_name["01_raw.png"].json_path is None
+    assert nodes_by_name["01_raw.png"].detect_only is False
+    assert nodes_by_name["02_detected.png"].json_path is not None
+    assert nodes_by_name["02_detected.png"].detect_only is True
+    assert nodes_by_name["03_done.png"].json_path is not None
+    assert nodes_by_name["03_done.png"].detect_only is False
+
+    # Incremental transition: untranslated -> detected -> translated
+    snap2 = snapshot.with_file_translated(
+        str(img_untranslated),
+        json_path=str(det_json),
+        output_path=str(img_untranslated),
+        detect_only=True,
+    )
+    node_raw = next(c for c in snap2.roots[0].children if os.path.basename(c.path) == "01_raw.png")
+    assert node_raw.detect_only is True
+    assert node_raw.output_path is None
+
+    snap3 = snap2.with_file_translated(
+        str(img_untranslated),
+        json_path=str(done_json),
+        output_path=str(img_untranslated),
+        detect_only=False,
+    )
+    node_raw2 = next(c for c in snap3.roots[0].children if os.path.basename(c.path) == "01_raw.png")
+    assert node_raw2.detect_only is False
+    assert node_raw2.output_path is not None

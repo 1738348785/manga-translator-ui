@@ -879,11 +879,20 @@ class MangaTranslator:
             logger.warning("Cannot determine image dimensions; using defaults")
             original_width, original_height = 0, 0
         
-        data_to_save = {
-            'regions': regions_data,
-            'original_width': original_width,
-            'original_height': original_height
-        }
+        data_to_save = (
+            {
+                'detect_only': True,
+                'regions': regions_data,
+                'original_width': original_width,
+                'original_height': original_height,
+            }
+            if is_detect_only_save
+            else {
+                'regions': regions_data,
+                'original_width': original_width,
+                'original_height': original_height,
+            }
+        )
 
         preserved_skip_font_scaling = getattr(ctx, 'skip_font_scaling', None)
         if preserved_skip_font_scaling is None and os.path.exists(text_output_file):

@@ -1550,5 +1550,6 @@
   "Start Translation from Boxes": "Start Translation from Boxes",
   "Tip: Only detect text boxes and save them to JSON without OCR, translation, inpainting or rendering. Review/edit boxes in Editor, then run 'Translate from Existing Boxes'.": "Tip: Only detect text boxes and save them to JSON without OCR, translation, inpainting or rendering. Review/edit boxes in Editor, then run 'Translate from Existing Boxes'.",
   "Tip: Reads saved text boxes from existing JSON (skipping detection) and runs OCR, translation, inpainting and rendering.": "Tip: Reads saved text boxes from existing JSON (skipping detection) and runs OCR, translation, inpainting and rendering.",
-  "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?": "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?"
+  "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?": "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?",
+  "Detected": "Detected"
 }

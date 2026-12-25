@@ -1550,5 +1550,6 @@
   "Start Translation from Boxes": "기존 박스로 번역 시작",
   "Tip: Only detect text boxes and save them to JSON without OCR, translation, inpainting or rendering. Review/edit boxes in Editor, then run 'Translate from Existing Boxes'.": "팁: 텍스트 박스만 감지하여 JSON에 저장합니다(OCR, 번역, 인페인팅, 렌더링 생략). 편집기에서 박스를 수정한 뒤 '기존 박스로 번역'을 실행하세요",
   "Tip: Reads saved text boxes from existing JSON (skipping detection) and runs OCR, translation, inpainting and rendering.": "팁: 기존 JSON의 텍스트 박스를 불러와(감지 건너뜀) OCR, 번역, 인페인팅 및 렌더링을 순서대로 실행합니다",
-  "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?": "감지가 완료되어 {count}개 파일이 저장되었습니다.\n\n편집기에서 열어 텍스트 박스를 확인·수정하시겠습니까?"
+  "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?": "감지가 완료되어 {count}개 파일이 저장되었습니다.\n\n편집기에서 열어 텍스트 박스를 확인·수정하시겠습니까?",
+  "Detected": "감지됨"
 }
