@@ -317,30 +317,29 @@ def test_editor_detection_draft_blocks_auto_export_on_switch(tmp_path):
     from desktop_qt_ui.editor.controller_document_service import (
         EditorControllerDocumentService,
     )
+    from desktop_qt_ui.editor.document_state import DocumentSnapshot, EditorDocument
 
     img_path = tmp_path / "draft_01.png"
-    Image.fromarray(np.full((64, 64, 3), 255, dtype=np.uint8)).save(img_path)
-    json_path = Path(get_json_path(str(img_path), create_dir=True))
-    json_path.write_text(
-        json.dumps(
+    pil_img = Image.fromarray(np.full((64, 64, 3), 255, dtype=np.uint8))
+    pil_img.save(img_path)
+
+    snap = DocumentSnapshot(
+        source_path=str(img_path),
+        image=pil_img,
+        regions=[
             {
-                str(img_path): {
-                    "detect_only": True,
-                    "regions": [
-                        {
-                            "lines": [_make_rect_pts(5, 5, 30, 30).tolist()],
-                            "text": "",
-                            "translation": "",
-                        }
-                    ],
-                }
+                "lines": [_make_rect_pts(5, 5, 30, 30).tolist()],
+                "text": "",
+                "translation": "",
             }
-        ),
-        encoding="utf-8",
+        ],
+        detect_only=True,
     )
+    doc = EditorDocument.from_snapshot(1, snap)
+    assert doc.detect_only is True
 
     fake_model = SimpleNamespace(
-        get_source_image_path=lambda: str(img_path),
+        is_detect_only=lambda: doc.detect_only,
         get_refined_mask=lambda: None,
         get_raw_mask=lambda: None,
         get_regions=lambda: [{"text": "", "translation": ""}],
@@ -349,10 +348,16 @@ def test_editor_detection_draft_blocks_auto_export_on_switch(tmp_path):
     svc = EditorControllerDocumentService.__new__(EditorControllerDocumentService)
     svc.controller = fake_controller
 
+    # Pure in-memory check (no JSON file exists on disk at all!).
     assert svc._is_untranslated_detection_draft() is True
 
     # Once a region has a translation, it is no longer a pure detection draft.
     fake_model.get_regions = lambda: [{"text": "a", "translation": "译"}]
+    assert svc._is_untranslated_detection_draft() is False
+
+    # If detect_only is False, not a detection draft even if regions are empty.
+    fake_model.get_regions = lambda: [{"text": "", "translation": ""}]
+    doc.detect_only = False
     assert svc._is_untranslated_detection_draft() is False
 
 
