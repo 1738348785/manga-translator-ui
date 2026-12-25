@@ -2440,6 +2440,38 @@ class TranslationWorker(QObject):
             parts.append(f"已失败 {failed_count} 张")
         return " | ".join(parts)
     
+    def _build_file_completed_payload(self, ctx) -> Optional[dict]:
+        if not self._is_running:
+            return None
+        if self._get_context_value(ctx, 'translation_error'):
+            return None
+        if not (
+            self._get_context_value(ctx, 'success')
+            or self._get_context_value(ctx, 'result') is not None
+        ):
+            return None
+        source_path = self._get_context_value(ctx, 'image_name')
+        if not source_path:
+            return None
+        output_path = self._get_context_value(ctx, 'output_path')
+        json_path = self._get_context_value(ctx, 'json_path')
+        if not json_path:
+            from manga_translator.utils.path_manager import find_json_path
+            json_path = find_json_path(source_path)
+        is_skipped = bool(self._get_context_value(ctx, 'skipped', False))
+        if is_skipped:
+            from services.file_list_data_service import is_detect_only_json
+            is_detect_only = is_detect_only_json(json_path) if json_path else False
+        else:
+            is_detect_only = bool(self._get_context_value(ctx, 'detect_only_complete', False))
+        return {
+            'source_path': os.path.abspath(os.path.normpath(source_path)),
+            'output_path': os.path.abspath(os.path.normpath(output_path)) if output_path else None,
+            'json_path': os.path.abspath(os.path.normpath(json_path)) if json_path else None,
+            'detect_only': is_detect_only,
+            'skipped': is_skipped,
+        }
+
     def _calculate_output_path(self, image_path: str, save_info: dict) -> str:
         """
         计算输出文件的完整路径（用于预检查文件是否存在）
@@ -2908,30 +2940,9 @@ class TranslationWorker(QObject):
 
             def file_completed_hook(ctx):
                 try:
-                    if not self._is_running:
-                        return
-                    if self._get_context_value(ctx, 'translation_error'):
-                        return
-                    if not (
-                        self._get_context_value(ctx, 'success')
-                        or self._get_context_value(ctx, 'result') is not None
-                    ):
-                        return
-                    source_path = self._get_context_value(ctx, 'image_name')
-                    if not source_path:
-                        return
-                    output_path = self._get_context_value(ctx, 'output_path')
-                    json_path = self._get_context_value(ctx, 'json_path')
-                    if not json_path:
-                        from manga_translator.utils.path_manager import find_json_path
-                        json_path = find_json_path(source_path)
-                    file_completed_signal.emit({
-                        'source_path': os.path.abspath(os.path.normpath(source_path)),
-                        'output_path': os.path.abspath(os.path.normpath(output_path)) if output_path else None,
-                        'json_path': os.path.abspath(os.path.normpath(json_path)) if json_path else None,
-                        'detect_only': bool(self._get_context_value(ctx, 'detect_only_complete', False)),
-                        'skipped': bool(self._get_context_value(ctx, 'skipped', False)),
-                    })
+                    payload = self._build_file_completed_payload(ctx)
+                    if payload is not None:
+                        file_completed_signal.emit(payload)
                 except Exception:
                     pass
 
