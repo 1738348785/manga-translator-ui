@@ -93,7 +93,10 @@ from .text_color import NATIVE_COLOR_OCR_ENGINES, normalize_text_color_mode
 from .text_color import dispatch as dispatch_text_color
 from .text_color import prepare as prepare_text_color
 from .text_color import unload as unload_text_color
-from .textline_merge import dispatch as dispatch_textline_merge
+from .textline_merge import (
+    dispatch as dispatch_textline_merge,
+    estimate_block_line_count_from_text_geometry,
+)
 from .translators import (
     dispatch as dispatch_translation,
 )
@@ -4019,6 +4022,32 @@ class MangaTranslator:
 
             if not region.text:
                 continue
+
+            if region.is_block_box and len(world_lines) == 1:
+                pts_arr = np.round(world_lines[0]).astype(np.int64)
+                if pts_arr.shape == (4, 2):
+                    raw_est = None if is_custom_box else raw.get("estimated_line_count")
+                    proj_est = (
+                        int(raw_est)
+                        if isinstance(raw_est, (int, float))
+                        and not isinstance(raw_est, bool)
+                        and int(raw_est) >= 1
+                        else 1
+                    )
+                    block_tl = Quadrilateral(pts_arr, region.text, prob)
+                    if region.det_label:
+                        block_tl.det_label = region.det_label
+                    if region.detected_direction in ("h", "v"):
+                        block_tl.detected_direction = region.detected_direction
+                        block_tl.assigned_direction = region.detected_direction
+                    elif saved_dir in ("h", "v"):
+                        block_tl.assigned_direction = saved_dir
+                    refined_lines, refined_fs = estimate_block_line_count_from_text_geometry(
+                        block_tl, region, proj_est
+                    )
+                    region.estimated_line_count = int(refined_lines)
+                    if refined_fs is not None and refined_fs > 0:
+                        region.font_size = int(refined_fs)
 
             if not preset_text:
                 if skip_langs:

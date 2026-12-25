@@ -631,7 +631,7 @@ def test_translate_from_boxes_preserves_block_font_size_cap_on_resized_box(tmp_p
     Image.fromarray(np.full((240, 240, 3), 255, dtype=np.uint8)).save(img_path)
 
     # Box 0: detected multi-column block box (saved font_size=16) resized slightly in editor.
-    # Box 1: brand-new user-drawn box (no is_block_box, editor default font_size=24) spanning 80x100.
+    # Box 1: brand-new user-drawn single-line title box (no is_block_box, editor default font_size=24) spanning 80x200.
     json_path = Path(get_json_path(str(img_path), create_dir=True))
     json_path.write_text(
         json.dumps(
@@ -653,11 +653,11 @@ def test_translate_from_boxes_preserves_block_font_size_cap_on_resized_box(tmp_p
                             "translation": "",
                         },
                         {
-                            "lines": [_make_rect_pts(120, 20, 200, 120).tolist()],
-                            "center": [160.0, 70.0],
+                            "lines": [_make_rect_pts(120, 20, 200, 220).tolist()],
+                            "center": [160.0, 120.0],
                             "angle": 0.0,
                             "has_custom_white_frame": True,
-                            "white_frame_rect_local": [-40.0, -50.0, 40.0, 50.0],
+                            "white_frame_rect_local": [-40.0, -100.0, 40.0, 100.0],
                             "font_size": 24,
                             "text": "",
                             "translation": "",
@@ -674,7 +674,7 @@ def test_translate_from_boxes_preserves_block_font_size_cap_on_resized_box(tmp_p
     async def fake_ocr(self, config, ctx):
         for tl in ctx.textlines:
             cx = float(np.mean(tl.pts[:, 0]))
-            tl.text = "小さなセリフ" if cx < 100 else "大きなタイトル"
+            tl.text = "小さなセリフ" if cx < 100 else "大見出し"
             tl.prob = 0.99
         return ctx.textlines
 
@@ -700,9 +700,167 @@ def test_translate_from_boxes_preserves_block_font_size_cap_on_resized_box(tmp_p
 
     # Resized detected block box keeps its single-glyph font_size cap (16, not box width 54).
     assert seen_color_font_sizes["小さなセリフ"] == pytest.approx(16.0)
-    # Brand-new user-drawn box (not is_block_box) is NOT capped to the editor default 24.
-    assert seen_color_font_sizes["大きなタイトル"] == pytest.approx(80.0)
+    # Brand-new user-drawn single-line box (not is_block_box) is NOT capped to the editor default 24.
+    assert seen_color_font_sizes["大見出し"] == pytest.approx(80.0)
 
     by_text = {r.text: r.font_size for r in ctx.text_regions}
     assert by_text["小さなセリフ"] == 16
-    assert by_text["大きなタイトル"] == 80
+    assert by_text["大見出し"] == 80
+
+
+def test_translate_from_boxes_refines_estimated_line_count_after_ocr(tmp_path):
+    from manga_translator.translators.common import CommonTranslator
+
+    img_path = tmp_path / "line_count_resume.png"
+    Image.fromarray(np.full((600, 800, 3), 255, dtype=np.uint8)).save(img_path)
+
+    # 1. Resized 4-column detected block box (like R05): custom frame wipes stale count,
+    #    post-OCR text-geometry check must recover 4 lines so AI receives original_region_count=4.
+    # 2. Resized 3-column small detected block box (like R10): must recover 3 lines and keep font_size=16.
+    # 3. Resized detected box narrowed down to 1 column: stale estimated_line_count=3 must drop to 1.
+    # 4. Untouched detected block box with under-counted projection (3 -> 4, like R02): upgrades after OCR.
+    # 5. Brand-new hand-drawn multi-column box: recovers multi-line count and sane single-column font_size.
+    # 6. Untouched detected SFX box (onomatopoeia): preserves saved line count without geometric inflation.
+    json_path = Path(get_json_path(str(img_path), create_dir=True))
+    json_path.write_text(
+        json.dumps(
+            {
+                str(img_path): {
+                    "detect_only": True,
+                    "original_width": 800,
+                    "original_height": 600,
+                    "regions": [
+                        {
+                            "lines": [_make_rect_pts(20, 20, 220, 240).tolist()],
+                            "center": [115.0, 126.5],
+                            "angle": 0.0,
+                            "has_custom_white_frame": True,
+                            "white_frame_rect_local": [-95.0, -106.5, 95.0, 106.5],
+                            "is_block_box": True,
+                            "estimated_line_count": 4,
+                            "detected_direction": "v",
+                            "direction": "v",
+                            "font_size": 26,
+                            "text": "",
+                            "translation": "",
+                        },
+                        {
+                            "lines": [_make_rect_pts(260, 20, 322, 91).tolist()],
+                            "center": [287.0, 55.0],
+                            "angle": 0.0,
+                            "has_custom_white_frame": True,
+                            "white_frame_rect_local": [-27.0, -35.0, 27.0, 35.0],
+                            "is_block_box": True,
+                            "estimated_line_count": 3,
+                            "detected_direction": "v",
+                            "direction": "v",
+                            "font_size": 16,
+                            "text": "",
+                            "translation": "",
+                        },
+                        {
+                            "lines": [_make_rect_pts(360, 20, 460, 200).tolist()],
+                            "center": [378.0, 110.0],
+                            "angle": 0.0,
+                            "has_custom_white_frame": True,
+                            "white_frame_rect_local": [-18.0, -90.0, 18.0, 90.0],
+                            "is_block_box": True,
+                            "estimated_line_count": 3,
+                            "detected_direction": "v",
+                            "direction": "v",
+                            "font_size": 26,
+                            "text": "",
+                            "translation": "",
+                        },
+                        {
+                            "lines": [_make_rect_pts(440, 20, 581, 204).tolist()],
+                            "center": [510.5, 112.0],
+                            "angle": 0.0,
+                            "is_block_box": True,
+                            "estimated_line_count": 3,
+                            "detected_direction": "v",
+                            "direction": "v",
+                            "font_size": 26,
+                            "text": "",
+                            "translation": "",
+                        },
+                        {
+                            "lines": [_make_rect_pts(20, 300, 160, 500).tolist()],
+                            "center": [90.0, 400.0],
+                            "angle": 0.0,
+                            "has_custom_white_frame": True,
+                            "white_frame_rect_local": [-70.0, -100.0, 70.0, 100.0],
+                            "direction": "v",
+                            "font_size": 24,
+                            "text": "",
+                            "translation": "",
+                        },
+                        {
+                            "lines": [_make_rect_pts(260, 300, 420, 460).tolist()],
+                            "center": [340.0, 380.0],
+                            "angle": 0.0,
+                            "is_block_box": True,
+                            "estimated_line_count": 1,
+                            "detected_direction": "v",
+                            "direction": "v",
+                            "det_label": "onomatopoeia",
+                            "font_size": 36,
+                            "text": "",
+                            "translation": "",
+                        },
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ocr_by_slot = [
+        "えー?別に比名子の寝床であって君のじゃないですか〜",
+        "そういう話してない!!",
+        "ひとりのセリフ",
+        "今日の入浴剤めちゃくちゃいい匂い〜...",
+        "大丈夫ですよぴったりくっついてひとり分の範囲で寝るので",
+        "ドキドキドキドキ",
+    ]
+
+    async def fake_ocr(self, config, ctx):
+        for idx, tl in enumerate(ctx.textlines):
+            tl.text = ocr_by_slot[idx]
+            tl.prob = 0.99
+        return ctx.textlines
+
+    async def fake_color(self, config, ctx):
+        for tl in ctx.textlines:
+            tl.fg_r, tl.fg_g, tl.fg_b = 15, 15, 15
+            tl.bg_r, tl.bg_g, tl.bg_b = 255, 255, 255
+        return ctx.textlines
+
+    translator = MangaTranslator(params={"translate_from_boxes": True, "use_gpu": False})
+    cfg = Config()
+    cfg.ocr.ocr = Ocr.mocr
+    img = Image.open(img_path)
+    img.name = str(img_path)
+    try:
+        with patch.object(MangaTranslator, "_run_ocr", fake_ocr), patch.object(
+            MangaTranslator, "_run_text_color", fake_color
+        ):
+            ctx = asyncio.run(translator._translate_until_translation(img, cfg))
+    finally:
+        img.close()
+
+    by_text = {r.text: r for r in ctx.text_regions}
+    assert CommonTranslator._resolve_region_line_count(by_text[ocr_by_slot[0]]) == 4
+    assert by_text[ocr_by_slot[0]].font_size == 26
+
+    assert CommonTranslator._resolve_region_line_count(by_text[ocr_by_slot[1]]) == 3
+    assert by_text[ocr_by_slot[1]].font_size == 16
+
+    assert CommonTranslator._resolve_region_line_count(by_text[ocr_by_slot[2]]) == 1
+
+    assert CommonTranslator._resolve_region_line_count(by_text[ocr_by_slot[3]]) == 4
+
+    assert CommonTranslator._resolve_region_line_count(by_text[ocr_by_slot[4]]) == 4
+    assert 20 <= by_text[ocr_by_slot[4]].font_size <= 50
+
+    assert CommonTranslator._resolve_region_line_count(by_text[ocr_by_slot[5]]) == 1
