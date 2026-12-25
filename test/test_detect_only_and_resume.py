@@ -446,3 +446,95 @@ def test_file_catalog_distinguishes_untranslated_detected_and_translated(tmp_pat
     node_raw2 = next(c for c in snap3.roots[0].children if os.path.basename(c.path) == "01_raw.png")
     assert node_raw2.detect_only is False
     assert node_raw2.output_path is not None
+
+
+def test_expanded_custom_box_seeds_uncovered_wing_while_preserving_original_strokes():
+    img = np.full((240, 320, 3), 255, dtype=np.uint8)
+    # Right column (detected) + left column (originally missed, user expanded box leftwards).
+    cv2.rectangle(img, (185, 65), (215, 155), (15, 15, 15), -1)
+    cv2.rectangle(img, (95, 65), (125, 155), (15, 15, 15), -1)
+
+    detect_mask_raw = np.zeros((240, 320), dtype=np.uint8)
+    cv2.rectangle(detect_mask_raw, (185, 65), (215, 155), 255, -1)
+
+    expanded_region = TextBlock(lines=[_make_rect_pts(80, 50, 230, 170)], texts=["expanded"])
+    expanded_region._is_custom_box = True
+
+    seeded = ensure_mask_raw_covers_regions(detect_mask_raw, (240, 320), [expanded_region])
+    # Right original stroke area stays crisp (exact same pixels as detector mask).
+    assert np.array_equal(seeded[65:155, 185:215], detect_mask_raw[65:155, 185:215])
+    # Newly exposed left wing gets seeded so missed left-column glyphs will be erased.
+    assert np.count_nonzero(seeded[65:155, 95:125]) > 100
+
+    tls = [Quadrilateral(expanded_region.lines[0].astype(np.int64), "expanded", 1.0)]
+    refined = _complete_mask_core(img, seeded.copy(), tls, show_progress=False)
+    assert refined is not None
+    assert np.count_nonzero(refined[65:155, 95:125]) > 100
+    assert np.count_nonzero(refined[65:155, 185:215]) > 100
+
+
+def test_translate_from_boxes_runs_text_color_before_fallback_mask_seeding(tmp_path):
+    img_path = tmp_path / "color_order.png"
+    img_arr = np.full((200, 200, 3), 255, dtype=np.uint8)
+    cv2.rectangle(img_arr, (40, 40), (140, 120), (15, 15, 15), 4)
+    Image.fromarray(img_arr).save(img_path)
+
+    # JSON has NO detect_mask_raw (simulates user-drawn box from scratch).
+    json_path = Path(get_json_path(str(img_path), create_dir=True))
+    json_path.write_text(
+        json.dumps(
+            {
+                str(img_path): {
+                    "detect_only": True,
+                    "original_width": 200,
+                    "original_height": 200,
+                    "regions": [
+                        {
+                            "lines": [_make_rect_pts(40, 40, 140, 120).tolist()],
+                            "center": [90.0, 80.0],
+                            "angle": 0.0,
+                            "has_custom_white_frame": True,
+                            "white_frame_rect_local": [-50.0, -40.0, 50.0, 40.0],
+                            "text": "",
+                            "translation": "",
+                        }
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen_mask_at_text_color = []
+
+    async def fake_ocr(self, config, ctx):
+        for tl in ctx.textlines:
+            tl.text = "テスト"
+            tl.prob = 0.99
+        return ctx.textlines
+
+    async def spy_text_color(self, config, ctx):
+        seen_mask_at_text_color.append(ctx.mask_raw)
+        for tl in ctx.textlines:
+            tl.fg_r, tl.fg_g, tl.fg_b = 15, 15, 15
+            tl.bg_r, tl.bg_g, tl.bg_b = 255, 255, 255
+        return ctx.textlines
+
+    translator = MangaTranslator(params={"translate_from_boxes": True, "use_gpu": False})
+    cfg = Config()
+    cfg.ocr.ocr = Ocr.mocr
+    img = Image.open(img_path)
+    img.name = str(img_path)
+    try:
+        with patch.object(MangaTranslator, "_run_ocr", fake_ocr), patch.object(
+            MangaTranslator, "_run_text_color", spy_text_color
+        ):
+            ctx = asyncio.run(translator._translate_until_translation(img, cfg))
+    finally:
+        img.close()
+
+    # At text_color time, mask_raw was NOT polluted with solid fallback blocks.
+    assert seen_mask_at_text_color == [None]
+    # After preprocess finishes, mask_raw IS seeded for inpainting refinement.
+    assert ctx.mask_raw is not None
+    assert np.count_nonzero(ctx.mask_raw[40:120, 40:140]) > 500

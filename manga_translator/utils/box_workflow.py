@@ -327,6 +327,7 @@ def ensure_mask_raw_covers_regions(
         out = np.where(arr > 0, np.uint8(255), np.uint8(0))
 
     seeded_lines = 0
+    expanded_seeded_lines = 0
     for region in text_regions or []:
         lines = getattr(region, "lines", None)
         if lines is None:
@@ -334,28 +335,53 @@ def ensure_mask_raw_covers_regions(
         lines_arr = normalize_lines_array(lines)
         if lines_arr is None:
             continue
+        is_custom_box = bool(getattr(region, "_is_custom_box", False))
         for poly in lines_arr:
             roi_info = _build_inset_polygon_mask(poly, img_h, img_w)
             if roi_info is None:
                 continue
             x0, y0, x1, y1, inset_roi = roi_info
+            roi_h, roi_w = y1 - y0, x1 - x0
 
             # Measure coverage inside the full polygon bounding area.
             pts = np.round(poly).astype(np.int32)
             pts[:, 0] = np.clip(pts[:, 0], 0, img_w - 1) - x0
             pts[:, 1] = np.clip(pts[:, 1], 0, img_h - 1) - y0
-            poly_mask = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+            poly_mask = np.zeros((roi_h, roi_w), dtype=np.uint8)
             cv2.fillPoly(poly_mask, [pts], 255)
-            covered_px = int(np.count_nonzero((out[y0:y1, x0:x1] > 0) & (poly_mask > 0)))
+            existing_in_poly = (out[y0:y1, x0:x1] > 0) & (poly_mask > 0)
+            covered_px = int(np.count_nonzero(existing_in_poly))
             if covered_px < min_covered_pixels:
                 roi_dst = out[y0:y1, x0:x1]
                 np.maximum(roi_dst, inset_roi, out=roi_dst)
                 seeded_lines += 1
+            elif is_custom_box:
+                # User expanded or shifted an existing box: keep original crisp
+                # strokes where present, and seed any newly exposed wing outside
+                # the original stroke bounding box so missed glyphs still erase.
+                ys, xs = np.nonzero(existing_in_poly)
+                pad = max(6, int(round(0.08 * min(roi_w, roi_h))))
+                mx0 = max(int(xs.min()) - pad, 0)
+                my0 = max(int(ys.min()) - pad, 0)
+                mx1 = min(int(xs.max()) + 1 + pad, roi_w)
+                my1 = min(int(ys.max()) + 1 + pad, roi_h)
+                covered_zone = np.zeros((roi_h, roi_w), dtype=bool)
+                covered_zone[my0:my1, mx0:mx1] = True
+                uncovered_seed = np.where(
+                    (inset_roi > 0) & (~covered_zone),
+                    np.uint8(255),
+                    np.uint8(0),
+                )
+                if int(np.count_nonzero(uncovered_seed)) >= min_covered_pixels:
+                    roi_dst = out[y0:y1, x0:x1]
+                    np.maximum(roi_dst, uncovered_seed, out=roi_dst)
+                    expanded_seeded_lines += 1
 
-    if seeded_lines > 0:
+    if seeded_lines > 0 or expanded_seeded_lines > 0:
         logger.info(
-            "Seeded fallback mask_raw pixels for %d user-added/moved textline(s)",
+            "Seeded fallback mask_raw pixels: %d new/moved line(s), %d expanded custom box(es)",
             seeded_lines,
+            expanded_seeded_lines,
         )
 
     return out
