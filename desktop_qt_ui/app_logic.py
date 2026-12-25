@@ -2929,6 +2929,7 @@ class TranslationWorker(QObject):
                         'source_path': os.path.abspath(os.path.normpath(source_path)),
                         'output_path': os.path.abspath(os.path.normpath(output_path)) if output_path else None,
                         'json_path': os.path.abspath(os.path.normpath(json_path)) if json_path else None,
+                        'detect_only': bool(self._get_context_value(ctx, 'detect_only_complete', False)),
                         'skipped': bool(self._get_context_value(ctx, 'skipped', False)),
                     })
                 except Exception:

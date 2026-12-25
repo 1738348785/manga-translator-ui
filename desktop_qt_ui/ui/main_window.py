@@ -716,18 +716,24 @@ class MainWindow(FluentWindow):
         source_path = info.get("source_path")
         output_path = info.get("output_path")
         json_path = info.get("json_path")
+        detect_only = info.get("detect_only")
+        if detect_only is not None:
+            detect_only = bool(detect_only)
         if not source_path:
             return
+        effective_output_path = None if detect_only else output_path
 
         self._file_catalog_snapshot = self._file_catalog_snapshot.with_file_translated(
             source_path,
             json_path=json_path,
-            output_path=output_path,
+            output_path=effective_output_path,
+            detect_only=detect_only,
         )
         self.main_view.file_list.mark_file_translated(
             source_path,
-            output_path=output_path,
+            output_path=effective_output_path,
             json_path=json_path,
+            detect_only=detect_only,
             snapshot=self._file_catalog_snapshot,
         )
         if hasattr(self.main_view, "batch_edit_panel"):
@@ -737,8 +743,9 @@ class MainWindow(FluentWindow):
         if self.editor_logic is not None:
             self.editor_logic.on_file_translated(
                 source_path,
-                output_path=output_path,
+                output_path=effective_output_path,
                 json_path=json_path,
+                detect_only=detect_only,
             )
 
     @pyqtSlot(list)

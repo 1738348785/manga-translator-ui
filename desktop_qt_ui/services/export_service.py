@@ -697,7 +697,11 @@ class ExportService:
 
         # load_text模式期望的格式：字典，键为图片路径，值为包含regions的字典
         # image_key 由调用方传入（可以是完整路径或文件名）
-        formatted_data = {image_key: {"regions": save_data}}
+        formatted_data = (
+            {image_key: {"detect_only": True, "regions": save_data}}
+            if is_detect_only_draft
+            else {image_key: {"regions": save_data}}
+        )
 
         # 添加超分和上色配置信息
         if config:
