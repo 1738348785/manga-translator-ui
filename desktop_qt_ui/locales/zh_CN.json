@@ -1543,5 +1543,12 @@
   "api_models_error_unsupported": "该翻译器不支持获取模型列表。",
   "api_models_error_failed": "获取模型列表失败：{error}",
   "Clear Selected": "清除选中",
-  "Search fonts…": "搜索字体…"
+  "Search fonts…": "搜索字体…",
+  "Detect Only": "仅检测",
+  "Translate from Existing Boxes": "基于已有框翻译",
+  "Start Detection": "开始检测",
+  "Start Translation from Boxes": "基于已有框翻译",
+  "Tip: Only detect text boxes and save them to JSON without OCR, translation, inpainting or rendering. Review/edit boxes in Editor, then run 'Translate from Existing Boxes'.": "提示：仅检测文本框并保存到 JSON，不执行 OCR、翻译、修复和渲染；可在编辑器中增删改框后，再使用“基于已有框翻译”完成后续流程",
+  "Tip: Reads saved text boxes from existing JSON (skipping detection) and runs OCR, translation, inpainting and rendering.": "提示：读取已有 JSON 中的文本框（跳过检测），依次执行 OCR、翻译、修复和渲染",
+  "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?": "检测完成，成功保存 {count} 个文件的检测框。\n\n是否在编辑器中打开以修正文本框？"
 }

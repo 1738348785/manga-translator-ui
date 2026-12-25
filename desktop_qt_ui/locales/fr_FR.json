@@ -1543,5 +1543,12 @@
   "api_test_error_sakura_base": "Veuillez d'abord configurer SAKURA_API_BASE.",
   "api_test_error_unsupported": "Ce traducteur ne prend pas en charge le test API.",
   "Clear Selected": "Effacer la sélection",
-  "Search fonts…": "Rechercher des polices…"
+  "Search fonts…": "Rechercher des polices…",
+  "Detect Only": "Détection uniquement",
+  "Translate from Existing Boxes": "Traduire depuis les cadres existants",
+  "Start Detection": "Démarrer la détection",
+  "Start Translation from Boxes": "Traduire depuis les cadres",
+  "Tip: Only detect text boxes and save them to JSON without OCR, translation, inpainting or rendering. Review/edit boxes in Editor, then run 'Translate from Existing Boxes'.": "Astuce : détecte uniquement les cadres de texte et les enregistre en JSON sans OCR, traduction, inpainting ni rendu. Corrigez les cadres dans l'éditeur puis lancez « Traduire depuis les cadres existants ».",
+  "Tip: Reads saved text boxes from existing JSON (skipping detection) and runs OCR, translation, inpainting and rendering.": "Astuce : lit les cadres de texte enregistrés dans le JSON existant (en ignorant la détection) puis exécute l'OCR, la traduction, l'inpainting et le rendu.",
+  "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?": "Détection terminée, {count} fichiers enregistrés.\n\nOuvrir les résultats dans l'éditeur pour vérifier les cadres ?"
 }

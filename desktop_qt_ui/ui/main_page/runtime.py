@@ -29,6 +29,8 @@ def update_workflow_mode_description(self, index: int | None = None):
         6: "Upscale Only",
         7: "Inpaint Only",
         8: "Replace Translation",
+        9: "Detect Only",
+        10: "Translate from Existing Boxes",
     }
     tip_keys = {
         0: "Tip: Standard translation pipeline with detection, OCR, translation and rendering",
@@ -40,6 +42,8 @@ def update_workflow_mode_description(self, index: int | None = None):
         6: "Tip: Only upscale images, no detection, OCR, translation or rendering",
         7: "Tip: Detect text regions and inpaint to output clean images, no translation or rendering",
         8: "Tip: Place translated images in manga_translator_work/translated_images with matching filenames. The app extracts translated text, matches regions on raw images, inpaints originals, and renders translated text.",
+        9: "Tip: Only detect text boxes and save them to JSON without OCR, translation, inpainting or rendering. Review/edit boxes in Editor, then run 'Translate from Existing Boxes'.",
+        10: "Tip: Reads saved text boxes from existing JSON (skipping detection) and runs OCR, translation, inpainting and rendering.",
     }
     try:
         local_json_export = bool(
@@ -169,7 +173,11 @@ def sync_workflow_mode_from_config(self):
         config = self.config_service.get_config()
         self.workflow_mode_combo.blockSignals(True)
         try:
-            if config.cli.replace_translation:
+            if config.cli.translate_from_boxes:
+                self.workflow_mode_combo.setCurrentIndex(10)
+            elif config.cli.detect_only:
+                self.workflow_mode_combo.setCurrentIndex(9)
+            elif config.cli.replace_translation:
                 self.workflow_mode_combo.setCurrentIndex(8)
             elif config.cli.inpaint_only:
                 self.workflow_mode_combo.setCurrentIndex(7)
@@ -205,6 +213,8 @@ def on_workflow_mode_changed(self, index: int):
     config.cli.colorize_only = False
     config.cli.upscale_only = False
     config.cli.inpaint_only = False
+    config.cli.detect_only = False
+    config.cli.translate_from_boxes = False
     config.cli.replace_translation = False
 
     if index == 1:
@@ -223,6 +233,10 @@ def on_workflow_mode_changed(self, index: int):
         config.cli.inpaint_only = True
     elif index == 8:
         config.cli.replace_translation = True
+    elif index == 9:
+        config.cli.detect_only = True
+    elif index == 10:
+        config.cli.translate_from_boxes = True
 
     self.config_service.set_config(config)
     self.config_service.save_config_file()
@@ -237,7 +251,11 @@ def update_start_button_text(self):
 
     try:
         config = self.config_service.get_config()
-        if config.cli.replace_translation:
+        if config.cli.translate_from_boxes:
+            self.start_button.setText(self._t("Start Translation from Boxes"))
+        elif config.cli.detect_only:
+            self.start_button.setText(self._t("Start Detection"))
+        elif config.cli.replace_translation:
             self.start_button.setText(self._t("Start Replace Translation"))
         elif config.cli.inpaint_only:
             self.start_button.setText(self._t("Start Inpainting"))

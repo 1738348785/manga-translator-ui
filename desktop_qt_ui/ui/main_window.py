@@ -764,17 +764,32 @@ class MainWindow(FluentWindow):
 
             from PyQt6.QtWidgets import QMessageBox
 
+            is_detect_only = bool(
+                getattr(getattr(self.config_service.get_config(), "cli", None), "detect_only", False)
+            )
+            prompt_text = (
+                self._t(
+                    "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?",
+                    count=len(saved_files),
+                )
+                if is_detect_only
+                else self._t(
+                    "Translation completed, {count} files saved.\n\nOpen results in editor?",
+                    count=len(saved_files),
+                )
+            )
             reply = show_error_dialog(
                 self,
                 self._t("Task Completed"),
                 "",
-                self._t(
-                    "Translation completed, {count} files saved.\n\nOpen results in editor?",
-                    count=len(saved_files),
-                ),
+                prompt_text,
                 icon=QMessageBox.Icon.Question,
                 buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                default_button=QMessageBox.StandardButton.No,
+                default_button=(
+                    QMessageBox.StandardButton.Yes
+                    if is_detect_only
+                    else QMessageBox.StandardButton.No
+                ),
             )
 
             if reply == QMessageBox.StandardButton.Yes:
@@ -797,6 +812,9 @@ class MainWindow(FluentWindow):
                 return True
 
             if getattr(cli, "load_text", False):
+                return True
+
+            if getattr(cli, "detect_only", False) or getattr(cli, "translate_from_boxes", False):
                 return True
 
             incompatible_modes = (

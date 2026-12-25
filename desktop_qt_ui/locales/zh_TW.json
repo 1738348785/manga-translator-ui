@@ -1543,5 +1543,12 @@
   "Tip: Requires existing JSON data. The app reads original text from JSON, translates it, writes results back to JSON, and deletes imagename_original.txt after success": "提示：需要預先存在 JSON 資料。程式會從 JSON 讀取原文並執行翻譯，完成後回寫 JSON，並刪除圖片名_original.txt。",
   "Unable to validate API Keys (.env). Please check the log and try again.": "無法驗證 API Keys(.env)，請檢查日誌後再重試。",
   "desc_detector_import_yolo_labels": "從 manga_translator_work/yolo_labels 讀取與圖片同名的 YOLO 標註檔案。在不同工作流程下依約定替換檢測框或補生成遮罩。",
-  "label_import_yolo_labels": "匯入固定YOLO框"
+  "label_import_yolo_labels": "匯入固定YOLO框",
+  "Detect Only": "僅偵測",
+  "Translate from Existing Boxes": "基於已有框翻譯",
+  "Start Detection": "開始偵測",
+  "Start Translation from Boxes": "基於已有框翻譯",
+  "Tip: Only detect text boxes and save them to JSON without OCR, translation, inpainting or rendering. Review/edit boxes in Editor, then run 'Translate from Existing Boxes'.": "提示：僅偵測文字框並儲存至 JSON，不執行 OCR、翻譯、修復與渲染；可在編輯器中增刪修改框後，再使用「基於已有框翻譯」完成後續流程",
+  "Tip: Reads saved text boxes from existing JSON (skipping detection) and runs OCR, translation, inpainting and rendering.": "提示：讀取已有 JSON 中的文字框（跳過偵測），依序執行 OCR、翻譯、修復與渲染",
+  "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?": "偵測完成，成功儲存 {count} 個檔案的偵測框。\n\n是否在編輯器中開啟以修正文字框？"
 }

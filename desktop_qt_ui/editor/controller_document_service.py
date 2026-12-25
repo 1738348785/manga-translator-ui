@@ -311,8 +311,17 @@ class EditorControllerDocumentService:
         has_unsaved = self.controller.export_service.has_unsaved_changes()
         pending_auto_export = bool(getattr(self, "_pending_auto_export", False))
         if has_unsaved or pending_auto_export:
-            auto_export = self._auto_export_on_switch_enabled()
-            auto_save = self._auto_save_on_switch_enabled()
+            is_detect_draft = self._is_untranslated_detection_draft()
+            auto_export = (
+                False
+                if is_detect_draft
+                else self._auto_export_on_switch_enabled()
+            )
+            auto_save = (
+                True
+                if (is_detect_draft and self._auto_export_on_switch_enabled())
+                else self._auto_save_on_switch_enabled()
+            )
             if has_unsaved and auto_save and not self.controller.save_editor_state():
                 self.logger.warning("Auto-save rejected; image switch aborted")
                 return
@@ -337,6 +346,40 @@ class EditorControllerDocumentService:
                     self.logger.warning("Save request failed; image switch aborted")
                     return
         self.do_load_image(image_path)
+
+    def _is_untranslated_detection_draft(self) -> bool:
+        """判断当前文档是否处于“仅检测修框草稿”状态（无蒙版、无译文）。
+
+        该状态下切图只保存工程 JSON，不自动导出未翻译生肉图片。
+        """
+        try:
+            source_path = self.model.get_source_image_path()
+            if not source_path:
+                return False
+            mask = self.model.get_refined_mask()
+            if mask is None:
+                mask = self.model.get_raw_mask()
+            if mask is not None and bool(mask.any()):
+                return False
+            regions = self.model.get_regions() or []
+            if any(
+                isinstance(r, dict) and str(r.get("translation") or "").strip()
+                for r in regions
+            ):
+                return False
+            json_path = find_json_path(source_path)
+            if not json_path or not os.path.exists(json_path):
+                return False
+            import json as _json
+
+            with open(json_path, "r", encoding="utf-8") as f:
+                data = _json.load(f)
+            if not isinstance(data, dict) or not data:
+                return False
+            image_data = next(iter(data.values()))
+            return isinstance(image_data, dict) and bool(image_data.get("detect_only"))
+        except Exception:
+            return False
 
     def _auto_export_on_switch_enabled(self) -> bool:
         try:

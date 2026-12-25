@@ -3043,6 +3043,15 @@ class TranslationWorker(QObject):
             elif cli_config.get('load_text', False):
                 workflow_mode = 'Import Translation and Render'
                 workflow_tip = 'Tip: Will read TXT files from manga_translator_work/originals/ or translations/ and render (prioritize _original.txt)'
+            elif cli_config.get('detect_only', False):
+                workflow_mode = 'Detect Only'
+                workflow_tip = "Tip: Only detect text boxes and save them to JSON without OCR, translation, inpainting or rendering. Review/edit boxes in Editor, then run 'Translate from Existing Boxes'."
+            elif cli_config.get('translate_from_boxes', False):
+                workflow_mode = 'Translate from Existing Boxes'
+                workflow_tip = 'Tip: Reads saved text boxes from existing JSON (skipping detection) and runs OCR, translation, inpainting and rendering.'
+            elif cli_config.get('inpaint_only', False):
+                workflow_mode = 'Inpaint Only'
+                workflow_tip = 'Tip: Detect text regions and inpaint to output clean images, no translation or rendering'
             elif cli_config.get('translate_json_only', False):
                 workflow_mode = 'Translate JSON Only'
                 workflow_tip = 'Tip: Requires existing JSON data. The app reads original text from JSON, translates it, writes results back to JSON, and deletes imagename_original.txt after success'

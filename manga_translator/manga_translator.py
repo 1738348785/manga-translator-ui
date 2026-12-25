@@ -40,6 +40,13 @@ from .utils import (
     visualize_textblocks,
 )
 from .utils.batch_skip import BatchInputPlan, input_path, plan_batch_inputs, slice_batch_indices
+from .utils.box_workflow import (
+    encode_single_channel_mask_b64,
+    ensure_mask_raw_covers_regions,
+    load_detected_boxes_payload,
+    resolve_saved_region_world_lines,
+    serialize_detected_panels,
+)
 from .utils.bubble import calc_region_bubble_overlap_ratio
 from .utils.generic import clean_text_for_langid, is_non_linguistic_symbol_char
 from .utils.onnx_runtime import set_onnx_gpu_disabled
@@ -531,6 +538,8 @@ class MangaTranslator:
         self.colorize_only = params.get('colorize_only', False)
         self.upscale_only = params.get('upscale_only', False)
         self.inpaint_only = params.get('inpaint_only', False)
+        self.detect_only = params.get('detect_only', False)
+        self.translate_from_boxes = params.get('translate_from_boxes', False)
         
         # 替换翻译模式（从已翻译图片复制翻译数据到生肉图片）
         self.replace_translation = params.get('replace_translation', False)
@@ -816,14 +825,17 @@ class MangaTranslator:
         # Prepare data for JSON serialization
         regions_data = [region.to_dict() for region in ctx.text_regions]
 
+        is_detect_only_save = bool(getattr(ctx, 'detect_only_complete', False))
+
         global_font_family = ''
-        if config and hasattr(config, 'render'):
-            global_font_family = getattr(config.render, 'font_family', None) or ''
-        if not global_font_family:
-            global_font_family = self.font_family or ''
+        if not is_detect_only_save:
+            if config and hasattr(config, 'render'):
+                global_font_family = getattr(config.render, 'font_family', None) or ''
+            if not global_font_family:
+                global_font_family = self.font_family or ''
 
         for region in regions_data:
-            if not region.get('font_family') and global_font_family:
+            if not is_detect_only_save and not region.get('font_family') and global_font_family:
                 region['font_family'] = global_font_family
             region.pop('font_path', None)
 
@@ -888,8 +900,12 @@ class MangaTranslator:
             except Exception as e:
                 logger.warning(f"Failed to preserve skip_font_scaling from existing JSON {text_output_file}: {e}")
 
+        # 仅检测模式：标记 detect_only 且不锁定字号，后续续跑按译文重新排版。
+        if is_detect_only_save:
+            data_to_save['detect_only'] = True
+            data_to_save['skip_font_scaling'] = False
         # 导出原文 / 仅翻译(JSON)：后续导入渲染应重新执行智能排版，不继承旧字号。
-        if (self.template and self.save_text) or self.translate_json_only:
+        elif (self.template and self.save_text) or self.translate_json_only:
             data_to_save['skip_font_scaling'] = False
         # 导出翻译模式保留固定字号，便于按已生成结果回放。
         elif self.generate_and_export:
@@ -930,7 +946,19 @@ class MangaTranslator:
             mask_to_save = ctx.mask
             mask_is_refined = True
 
-        if skip_mask_export:
+        if is_detect_only_save:
+            # 仅检测模式不写入编辑器精炼 mask_raw（避免编辑器打开时自动触发修补），
+            # 而是把原始检测笔画蒙版/气泡掩码/分镜框存入独立缓存字段供续跑复用。
+            detect_mask_b64 = encode_single_channel_mask_b64(getattr(ctx, 'mask_raw', None))
+            if detect_mask_b64:
+                data_to_save['detect_mask_raw'] = detect_mask_b64
+            detect_bubble_b64 = encode_single_channel_mask_b64(getattr(ctx, 'bubble_mask', None))
+            if detect_bubble_b64:
+                data_to_save['detect_bubble_mask'] = detect_bubble_b64
+            detect_panels = serialize_detected_panels(getattr(ctx, 'detected_panels', None))
+            if detect_panels:
+                data_to_save['detect_panels'] = detect_panels
+        elif skip_mask_export:
             logger.info("Import YOLO labels enabled in export mode: skipping mask save in JSON")
         elif self.save_mask and mask_to_save is not None:
             try:
@@ -2077,20 +2105,21 @@ class MangaTranslator:
         want_native_bubble_mask = (
             detector_provides_bubble_mask
             and ctx.bubble_mask is None
-            and self._should_prime_bubble_cache(config)
+            and (self.detect_only or self._should_prime_bubble_cache(config))
         )
         want_native_panels = (
             not should_use_imported_labels_only
             and detector_supports_native_panels(config.detector.detector)
             and (
-                not bool(getattr(config, 'force_simple_sort', False))
+                self.detect_only
+                or not bool(getattr(config, 'force_simple_sort', False))
                 or (
                     bool(getattr(config.inpainter, 'per_block_inpainting', False))
                     and config.inpainter.inpainter != Inpainter.blur
                 )
             )
         )
-        if not detector_provides_bubble_mask:
+        if not detector_provides_bubble_mask and not self.detect_only:
             self._prime_bubble_detection_cache(config, ctx)
 
         if should_use_imported_labels_only:
@@ -3432,6 +3461,548 @@ class MangaTranslator:
         
         return text_regions
 
+    def _filter_regions_by_min_area(
+        self,
+        config: Config,
+        ctx: Context,
+        text_regions: List[TextBlock],
+    ) -> List[TextBlock]:
+        """Apply single-box min_box_area_ratio filtering consistent with _run_textline_merge."""
+        if not text_regions or config.detector.min_box_area_ratio <= 0:
+            return text_regions
+
+        img_h, img_w = ctx.img_rgb.shape[:2]
+        img_total_pixels = img_h * img_w
+        rearrange_plan = build_det_rearrange_plan(
+            ctx.img_rgb,
+            tgt_size=config.detector.detection_size,
+            min_effective_short_side=config.detector.det_rearrange_min_effective_short_side,
+        )
+        if rearrange_plan is not None:
+            w = int(rearrange_plan['w'])
+            patch_size = int(rearrange_plan['patch_size'])
+            max_patch_aspect_ratio = 3.0
+            if (patch_size / w) > max_patch_aspect_ratio:
+                tile_pixels = (max_patch_aspect_ratio * w) * w
+            else:
+                tile_pixels = patch_size * w
+        else:
+            tile_pixels = img_total_pixels
+
+        if tile_pixels <= 0:
+            return text_regions
+
+        filtered: List[TextBlock] = []
+        removed = 0
+        for region in text_regions:
+            if len(region.lines) > 1:
+                filtered.append(region)
+                continue
+            region_area = region.real_area
+            area_ratio = region_area / tile_pixels
+            if region_area <= 16 or area_ratio <= config.detector.min_box_area_ratio:
+                removed += 1
+            else:
+                filtered.append(region)
+
+        if removed > 0:
+            logger.info(
+                f"[Detect Only] Post-merge area filter removed {removed}/{len(text_regions)} tiny single-box region(s)"
+            )
+        return filtered
+
+    async def _run_detect_only_preprocess(self, config: Config, ctx: Context) -> Context:
+        """Run detection + textline merge only, clearing placeholder texts for manual box review."""
+        logger.info("=== Detect Only Mode ===")
+        logger.info("Pipeline: Detection → Textline Merge → Save JSON (skip OCR, translation, inpainting, rendering)")
+
+        ctx.img_rgb, ctx.img_alpha = load_image(ctx.upscaled)
+        ctx.bubble_mask = None
+        ctx.bubble_mask_failed = False
+        ctx.bubble_seams = None
+
+        if ctx.img_rgb is None or ctx.img_rgb.size == 0 or len(ctx.img_rgb.shape) < 2 or ctx.img_rgb.shape[0] == 0 or ctx.img_rgb.shape[1] == 0:
+            err = RuntimeError("Failed to load image: img_rgb is empty or invalid")
+            if not self.ignore_errors:
+                raise err
+            raise FileTranslationFailure("preprocessing", err) from err
+
+        await self._report_progress('detection')
+        try:
+            ctx.textlines, ctx.mask_raw, _ = await self._run_detection(config, ctx)
+        except Exception as e:
+            logger.error(f"Error during detection:\n{traceback.format_exc()}")
+            if not self.ignore_errors:
+                raise
+            raise FileTranslationFailure("detection", e) from e
+
+        if not ctx.textlines:
+            logger.info("[Detect Only] No textlines detected; saving empty region list.")
+            ctx.text_regions = []
+            ctx.mask = None
+            ctx.detect_only_complete = True
+            await self._report_progress('detect-only-complete', True)
+            return ctx
+
+        for textline in ctx.textlines:
+            textline.text = "TEXT"
+
+        fallback_line_spacing = 1.0
+        fallback_letter_spacing = 1.0
+        if hasattr(config, 'render'):
+            if getattr(config.render, 'line_spacing', None) is not None:
+                fallback_line_spacing = float(config.render.line_spacing)
+            if getattr(config.render, 'letter_spacing', None) is not None:
+                fallback_letter_spacing = float(config.render.letter_spacing)
+
+        await self._report_progress('textline_merge')
+        try:
+            text_regions = await dispatch_textline_merge(
+                ctx.textlines,
+                ctx.img_rgb.shape[1],
+                ctx.img_rgb.shape[0],
+                config,
+                verbose=self.verbose,
+                model_assisted_other_textlines=(
+                    getattr(ctx, 'model_assisted_other_textlines', None)
+                    if bool(getattr(config.ocr, 'merge_special_require_full_wrap', True))
+                    else None
+                ),
+            )
+        except Exception:
+            logger.error(f"[Detect Only] Error during textline merge:\n{traceback.format_exc()}")
+            logger.warning("[Detect Only] Falling back to simple text_regions (1 textline = 1 region)")
+            text_regions = []
+            for textline in ctx.textlines:
+                text_regions.append(
+                    TextBlock(
+                        lines=[textline.pts],
+                        texts=["TEXT"],
+                        font_size=int(textline.font_size) if hasattr(textline, 'font_size') else 20,
+                        angle=0,
+                        prob=textline.prob if hasattr(textline, 'prob') else 1.0,
+                        fg_color=(0, 0, 0),
+                        bg_color=(255, 255, 255),
+                        line_spacing=fallback_line_spacing,
+                        letter_spacing=fallback_letter_spacing,
+                        is_block_box=bool(getattr(textline, 'is_block_box', False)),
+                        estimated_line_count=getattr(textline, 'estimated_line_count', None),
+                        detected_direction=getattr(textline, 'detected_direction', None),
+                        det_label=getattr(textline, 'det_label', None),
+                    )
+                )
+
+        text_regions = self._filter_regions_by_min_area(config, ctx, text_regions)
+        if text_regions:
+            text_regions = sort_regions(
+                text_regions,
+                right_to_left=config.render.rtl,
+                img=ctx.img_rgb,
+                force_simple_sort=config.force_simple_sort,
+                panels=getattr(ctx, 'detected_panels', None),
+            )
+
+        for region in text_regions:
+            region.texts = [""]
+            region.text = ""
+            region.text_raw = ""
+            region.translation = ""
+            region.translation_raw = ""
+            region.translation_rich = None
+            region.font_family = ""
+
+        ctx.text_regions = text_regions
+        ctx.mask = None
+        ctx.detect_only_complete = True
+        logger.info(f"[Detect Only] Completed: saved {len(text_regions)} region box(es)")
+        await self._report_progress('detect-only-complete', True)
+        return ctx
+
+    @staticmethod
+    def _parse_saved_rgb(raw_value: Any, fallback: Tuple[int, int, int]) -> Tuple[int, int, int]:
+        if isinstance(raw_value, (list, tuple)) and len(raw_value) == 3:
+            try:
+                return (int(raw_value[0]), int(raw_value[1]), int(raw_value[2]))
+            except (TypeError, ValueError):
+                return fallback
+        if isinstance(raw_value, str) and raw_value.startswith('#') and len(raw_value) == 7:
+            try:
+                return (int(raw_value[1:3], 16), int(raw_value[3:5], 16), int(raw_value[5:7], 16))
+            except (TypeError, ValueError):
+                return fallback
+        return fallback
+
+    @staticmethod
+    def _match_ocr_results_to_box_specs(
+        ocr_input: List[Quadrilateral],
+        ocr_output: List[Quadrilateral],
+    ) -> dict[int, List[Tuple[int, Quadrilateral]]]:
+        """Group OCR/colored Quadrilateral results back to their originating saved region index."""
+        grouped: dict[int, List[Tuple[int, Quadrilateral]]] = {}
+        unmatched: List[Quadrilateral] = []
+
+        for tl in ocr_output:
+            owner_idx = getattr(tl, '_owner_region_idx', None)
+            line_idx = int(getattr(tl, '_owner_line_idx', 0))
+            if owner_idx is not None:
+                grouped.setdefault(int(owner_idx), []).append((line_idx, tl))
+            else:
+                unmatched.append(tl)
+
+        if unmatched and ocr_input:
+            input_centers = [
+                (
+                    int(getattr(src, '_owner_region_idx', -1)),
+                    int(getattr(src, '_owner_line_idx', 0)),
+                    np.mean(np.asarray(src.pts, dtype=np.float64), axis=0),
+                )
+                for src in ocr_input
+                if getattr(src, '_owner_region_idx', None) is not None
+            ]
+            for tl in unmatched:
+                pts = np.asarray(tl.pts, dtype=np.float64)
+                if pts.size == 0 or not input_centers:
+                    continue
+                center = np.mean(pts, axis=0)
+                best_owner, best_line, _ = min(
+                    input_centers,
+                    key=lambda item: float(np.sum((item[2] - center) ** 2)),
+                )
+                if best_owner >= 0:
+                    grouped.setdefault(best_owner, []).append((best_line, tl))
+
+        for tl in ocr_input:
+            if hasattr(tl, '_owner_region_idx'):
+                delattr(tl, '_owner_region_idx')
+            if hasattr(tl, '_owner_line_idx'):
+                delattr(tl, '_owner_line_idx')
+        for tl in ocr_output:
+            if hasattr(tl, '_owner_region_idx'):
+                delattr(tl, '_owner_region_idx')
+            if hasattr(tl, '_owner_line_idx'):
+                delattr(tl, '_owner_line_idx')
+
+        for entries in grouped.values():
+            entries.sort(key=lambda pair: pair[0])
+        return grouped
+
+    async def _run_translate_from_boxes_preprocess(self, config: Config, ctx: Context) -> Context:
+        """Load reviewed boxes from JSON (skip detection), then run OCR, text color, and mask seeding."""
+        logger.info("=== Translate from Existing Boxes Mode ===")
+        logger.info("Pipeline: Load JSON Boxes → OCR → Text Color → Translation → Mask Refinement → Inpainting → Rendering")
+
+        image_name = getattr(ctx, 'image_name', None) or getattr(ctx.input, 'name', None)
+        payload = load_detected_boxes_payload(image_name)
+        if payload is None:
+            err = FileNotFoundError(
+                f"Detected boxes JSON not found for {os.path.basename(image_name or '')}; "
+                "please run 'Detect Only' first."
+            )
+            if not self.ignore_errors:
+                raise err
+            raise FileTranslationFailure("preprocessing", err) from err
+
+        ctx.img_rgb, ctx.img_alpha = load_image(ctx.upscaled)
+        ctx.bubble_mask = None
+        ctx.bubble_mask_failed = False
+        ctx.bubble_seams = None
+        ctx.detected_panels = payload.get("detect_panels")
+
+        if ctx.img_rgb is None or ctx.img_rgb.size == 0 or len(ctx.img_rgb.shape) < 2 or ctx.img_rgb.shape[0] == 0 or ctx.img_rgb.shape[1] == 0:
+            err = RuntimeError("Failed to load image: img_rgb is empty or invalid")
+            if not self.ignore_errors:
+                raise err
+            raise FileTranslationFailure("preprocessing", err) from err
+
+        img_h, img_w = ctx.img_rgb.shape[:2]
+        cached_bubble = payload.get("detect_bubble_mask")
+        if cached_bubble is not None and cached_bubble.size > 0:
+            if cached_bubble.shape[:2] != (img_h, img_w):
+                cached_bubble = cv2.resize(cached_bubble, (img_w, img_h), interpolation=cv2.INTER_NEAREST)
+            ctx.bubble_mask = np.where(cached_bubble > 0, np.uint8(255), np.uint8(0))
+            ctx.bubble_mask_failed = False
+            logger.info(
+                f"[Translate from Boxes] Reused cached bubble mask from JSON "
+                f"(nonzero={int(np.count_nonzero(ctx.bubble_mask))})"
+            )
+        else:
+            self._prime_bubble_detection_cache(config, ctx)
+
+        raw_regions = payload.get("regions") or []
+        base_mask_raw = payload.get("detect_mask_raw")
+        from_detect_only = bool(payload.get("detect_only", False))
+
+        if not raw_regions:
+            logger.info("[Translate from Boxes] Saved JSON has 0 boxes; skipping OCR/translation/rendering.")
+            ctx.text_regions = []
+            ctx.mask_raw = np.zeros((img_h, img_w), dtype=np.uint8)
+            ctx.result = ctx.upscaled
+            await self._report_progress('skip-no-regions', True)
+            return await self._revert_upscale(config, ctx)
+
+        box_specs: List[dict] = []
+        ocr_textlines: List[Quadrilateral] = []
+        for raw_region in raw_regions:
+            if not isinstance(raw_region, dict):
+                continue
+            world_lines, is_custom_box = resolve_saved_region_world_lines(raw_region)
+            if world_lines is None or len(world_lines) == 0:
+                continue
+
+            preset_text = str(raw_region.get("text") or "").replace("\\n", "\n").strip()
+            spec_idx = len(box_specs)
+            spec = {
+                "raw": raw_region,
+                "world_lines": world_lines,
+                "is_custom_box": is_custom_box,
+                "preset_text": preset_text,
+            }
+            box_specs.append(spec)
+
+            if not preset_text:
+                prob = float(raw_region.get("prob", 1.0) or 1.0)
+                raw_dir = raw_region.get("detected_direction") or raw_region.get("direction")
+                assigned_dir = None
+                if raw_dir in ("v", "vertical"):
+                    assigned_dir = "v"
+                elif raw_dir in ("h", "horizontal"):
+                    assigned_dir = "h"
+                saved_fs = float(raw_region.get("font_size") or -1)
+                is_block = bool(is_custom_box or raw_region.get("is_block_box", False))
+                det_label = raw_region.get("det_label")
+
+                for line_idx, poly in enumerate(world_lines):
+                    pts_i = np.round(poly).astype(np.int64)
+                    pts_i[:, 0] = np.clip(pts_i[:, 0], 0, max(img_w - 1, 0))
+                    pts_i[:, 1] = np.clip(pts_i[:, 1], 0, max(img_h - 1, 0))
+                    q = Quadrilateral(pts_i, "", prob)
+                    if not is_custom_box and saved_fs > 0 and is_block:
+                        q.font_size = min(float(q.font_size), saved_fs)
+                    if assigned_dir in ("h", "v"):
+                        q.assigned_direction = assigned_dir
+                        q.direction = assigned_dir
+                    q.is_block_box = is_block
+                    if isinstance(det_label, str) and det_label.strip():
+                        q.det_label = det_label.strip().lower()
+                    q._owner_region_idx = spec_idx
+                    q._owner_line_idx = line_idx
+                    ocr_textlines.append(q)
+
+        if not box_specs:
+            logger.info("[Translate from Boxes] No valid boxes parsed from JSON; skipping.")
+            ctx.text_regions = []
+            ctx.mask_raw = np.zeros((img_h, img_w), dtype=np.uint8)
+            ctx.result = ctx.upscaled
+            await self._report_progress('skip-no-regions', True)
+            return await self._revert_upscale(config, ctx)
+
+        # Seed mask_raw before text_color so pixel color extraction works on user-added boxes too.
+        prelim_regions = [
+            type("_LinesHolder", (), {"lines": spec["world_lines"]})()
+            for spec in box_specs
+        ]
+        ctx.mask_raw = ensure_mask_raw_covers_regions(base_mask_raw, (img_h, img_w), prelim_regions)
+
+        grouped_ocr: dict[int, List[Tuple[int, Quadrilateral]]] = {}
+        if ocr_textlines:
+            ctx.textlines = ocr_textlines
+            await self._report_progress('ocr')
+            try:
+                ocr_results = await self._run_ocr(config, ctx)
+            except Exception as e:
+                logger.error(f"[Translate from Boxes] Error during OCR:\n{traceback.format_exc()}")
+                if not self.ignore_errors:
+                    raise
+                raise FileTranslationFailure("ocr", e) from e
+
+            ctx.textlines = ocr_results
+            try:
+                colored_results = await self._run_text_color(config, ctx)
+            except Exception as e:
+                logger.error(f"[Translate from Boxes] Error during text_color:\n{traceback.format_exc()}")
+                if not self.ignore_errors:
+                    raise
+                raise FileTranslationFailure("text_color", e) from e
+
+            grouped_ocr = self._match_ocr_results_to_box_specs(ocr_textlines, colored_results)
+
+        default_global_font = (getattr(config.render, 'font_family', None) or self.font_family or '').strip()
+        default_line_spacing = getattr(config.render, 'line_spacing', None)
+        default_letter_spacing = getattr(config.render, 'letter_spacing', None)
+        default_stroke_width = getattr(config.render, 'stroke_width', 0.07)
+
+        keep_lang = str(getattr(config.translator, 'keep_lang', 'none') or 'none').strip().upper()
+        keep_lang_enabled = keep_lang not in _KEEP_LANG_NONE_VALUES
+        skip_langs = (
+            [lang.strip().upper() for lang in config.translator.skip_lang.split(',')]
+            if config.translator.skip_lang is not None
+            else []
+        )
+
+        rebuilt_regions: List[TextBlock] = []
+        for spec_idx, spec in enumerate(box_specs):
+            raw = spec["raw"]
+            world_lines = spec["world_lines"]
+            is_custom_box = spec["is_custom_box"]
+            preset_text = spec["preset_text"]
+
+            if preset_text:
+                texts = [preset_text]
+                fg_color = self._parse_saved_rgb(
+                    raw.get("font_color") or raw.get("fg_colors") or raw.get("fg_color"),
+                    (0, 0, 0),
+                )
+                bg_color = self._parse_saved_rgb(
+                    raw.get("bg_colors") or raw.get("bg_color") or raw.get("text_stroke_color"),
+                    (255, 255, 255),
+                )
+                prob = float(raw.get("prob", 1.0) or 1.0)
+                raw_fs = float(raw.get("font_size") or -1)
+                if raw_fs <= 0 or is_custom_box:
+                    est_fs = float(np.mean([Quadrilateral(np.round(p).astype(np.int64), "", 1.0).font_size for p in world_lines]))
+                    font_size = max(int(round(est_fs)), 12)
+                else:
+                    font_size = int(round(raw_fs))
+            else:
+                entries = grouped_ocr.get(spec_idx) or []
+                matched_tls = [tl for _, tl in entries if (getattr(tl, 'text', '') or '').strip()]
+                if not matched_tls:
+                    continue
+
+                texts = [tl.text for tl in matched_tls]
+                weights = [max(1.0, float(getattr(tl, 'area', 1.0))) for tl in matched_tls]
+                w_sum = sum(weights)
+                prob = float(sum(float(getattr(tl, 'prob', 1.0)) * w for tl, w in zip(matched_tls, weights)) / w_sum)
+                fg_color = (
+                    int(round(sum(int(getattr(tl, 'fg_r', 0)) * w for tl, w in zip(matched_tls, weights)) / w_sum)),
+                    int(round(sum(int(getattr(tl, 'fg_g', 0)) * w for tl, w in zip(matched_tls, weights)) / w_sum)),
+                    int(round(sum(int(getattr(tl, 'fg_b', 0)) * w for tl, w in zip(matched_tls, weights)) / w_sum)),
+                )
+                bg_color = (
+                    int(round(sum(int(getattr(tl, 'bg_r', 255)) * w for tl, w in zip(matched_tls, weights)) / w_sum)),
+                    int(round(sum(int(getattr(tl, 'bg_g', 255)) * w for tl, w in zip(matched_tls, weights)) / w_sum)),
+                    int(round(sum(int(getattr(tl, 'bg_b', 255)) * w for tl, w in zip(matched_tls, weights)) / w_sum)),
+                )
+                raw_fs = float(raw.get("font_size") or -1)
+                if raw_fs > 0 and not is_custom_box:
+                    font_size = int(round(raw_fs))
+                else:
+                    font_size = max(int(round(np.mean([float(getattr(tl, 'font_size', 20)) for tl in matched_tls]))), 12)
+
+            if config.render.font_color_fg:
+                fg_color = tuple(config.render.font_color_fg)
+            if config.render.font_color_bg:
+                bg_color = tuple(config.render.font_color_bg)
+
+            saved_font = str(raw.get("font_family") or "").strip()
+            if from_detect_only and saved_font == default_global_font:
+                saved_font = ""
+
+            saved_angle = float(raw.get("angle") or 0.0)
+            saved_dir = raw.get("direction", "auto")
+            if saved_dir == "vertical":
+                saved_dir = "v"
+            elif saved_dir == "horizontal":
+                saved_dir = "h"
+            if saved_dir not in ("h", "v", "auto"):
+                saved_dir = "auto"
+
+            saved_align = raw.get("alignment", "auto")
+            if saved_align not in ("left", "center", "right", "auto"):
+                saved_align = "auto"
+
+            ls = raw.get("line_spacing")
+            line_spacing = float(ls) if ls is not None else (float(default_line_spacing) if default_line_spacing is not None else 1.0)
+            lts = raw.get("letter_spacing")
+            letter_spacing = float(lts) if lts is not None else (float(default_letter_spacing) if default_letter_spacing is not None else 1.0)
+            sw = raw.get("stroke_width", raw.get("default_stroke_width"))
+            stroke_w = float(sw) if sw is not None else float(default_stroke_width)
+
+            region = TextBlock(
+                lines=world_lines,
+                texts=texts,
+                font_size=font_size,
+                angle=saved_angle,
+                fg_color=fg_color,
+                bg_color=bg_color,
+                line_spacing=line_spacing,
+                letter_spacing=letter_spacing,
+                font_family=saved_font,
+                direction=saved_dir,
+                alignment=saved_align,
+                default_stroke_width=stroke_w,
+                target_lang=config.translator.target_lang,
+                prob=prob,
+                adjust_bg_color=not bool(config.render.font_color_bg),
+                is_block_box=bool(is_custom_box or raw.get("is_block_box", False)),
+                estimated_line_count=None if is_custom_box else raw.get("estimated_line_count"),
+                detected_direction=raw.get("detected_direction"),
+                det_label=raw.get("det_label"),
+            )
+            region.text = (region.text or "").strip()
+            region.text_raw = region.text
+
+            if not region.text:
+                continue
+
+            if not preset_text:
+                if skip_langs:
+                    try:
+                        cleaned_txt = clean_text_for_langid(region.text)
+                        if cleaned_txt:
+                            det_lang, _ = langid.classify(cleaned_txt)
+                            src_lang = ISO_639_1_TO_VALID_LANGUAGES.get(det_lang, 'UNKNOWN')
+                            if src_lang != 'UNKNOWN' and src_lang.upper() in skip_langs:
+                                logger.info(f'[Translate from Boxes] Filtered skip_lang ({src_lang}): "{region.text}"')
+                                continue
+                    except Exception:
+                        pass
+
+                if keep_lang_enabled:
+                    detected_keep_lang = _detect_region_keep_language(region.text, keep_lang=keep_lang)
+                    if not _keep_language_matches(detected_keep_lang, keep_lang):
+                        logger.info(
+                            f'[Translate from Boxes] Filtered keep_lang ({detected_keep_lang} != {keep_lang}): "{region.text}"'
+                        )
+                        continue
+
+                if (
+                    len(region.text) < config.ocr.min_text_length
+                    or not is_valuable_text(region.text)
+                    or (
+                        not config.translator.no_text_lang_skip
+                        and langcodes.tag_distance(region.source_lang, config.translator.target_lang) == 0
+                    )
+                ):
+                    logger.info(f'[Translate from Boxes] Filtered non-translatable text: "{region.text}"')
+                    continue
+
+            rebuilt_regions.append(region)
+
+        if not rebuilt_regions:
+            logger.info("[Translate from Boxes] No translatable text found in saved boxes.")
+            ctx.text_regions = []
+            ctx.result = ctx.upscaled
+            await self._report_progress('skip-no-text', True)
+            return await self._revert_upscale(config, ctx)
+
+        ctx.text_regions = sort_regions(
+            rebuilt_regions,
+            right_to_left=config.render.rtl,
+            img=ctx.img_rgb,
+            force_simple_sort=config.force_simple_sort,
+            panels=getattr(ctx, 'detected_panels', None),
+        )
+        self._apply_pre_dictionary_to_regions(ctx)
+        # Rebuild final mask_raw seed strictly from surviving text_regions.
+        ctx.mask_raw = ensure_mask_raw_covers_regions(base_mask_raw, (img_h, img_w), ctx.text_regions)
+        ctx.mask = None
+        logger.info(
+            f"[Translate from Boxes] Prepared {len(ctx.text_regions)} region(s) from saved JSON "
+            f"(skipped detection)"
+        )
+        return ctx
+
     def _prune_context_history(self):
         """
         Prune translation history to prevent memory leaks in large batch tasks.
@@ -4269,6 +4840,8 @@ class MangaTranslator:
             or self.colorize_only
             or self.upscale_only
             or self.inpaint_only
+            or self.detect_only
+            or self.translate_from_boxes
             or self.replace_translation
         )
         effective_batch_concurrent = self.batch_concurrent and not has_incompatible_mode
@@ -4278,7 +4851,12 @@ class MangaTranslator:
         if first_config and hasattr(first_config.translator, 'translator'):
             translator_type = first_config.translator.translator
             is_hq_translator = translator_type in [Translator.openai_hq, Translator.gemini_hq]
-            is_import_export_mode = self.load_text or self.template or self.translate_json_only
+            is_import_export_mode = (
+                self.load_text
+                or self.template
+                or self.translate_json_only
+                or self.detect_only
+            )
             if is_hq_translator and not is_import_export_mode and not effective_batch_concurrent:
                 logger.info(f"Detected high-quality translator {translator_type}; enabling high-quality translation mode")
                 contexts = await self._translate_batch_high_quality(
@@ -4291,10 +4869,11 @@ class MangaTranslator:
                 )
                 return plan.merge_results(contexts)
             if is_hq_translator and is_import_export_mode:
-                logger.warning("Translation import/export mode detected; skipping high-quality translation and using the standard rendering pipeline.")
+                logger.warning("Translation import/export or detect-only mode detected; skipping high-quality translation and using the standard pipeline.")
 
-        if is_template_save_mode:
-            logger.info("Template+SaveText mode detected. Using one-item backend batches.")
+        if is_template_save_mode or self.detect_only:
+            mode_label = "Detect Only" if self.detect_only else "Template+SaveText"
+            logger.info(f"{mode_label} mode detected. Using one-item backend batches.")
             batch_size = 1
         elif batch_size <= 1 and not effective_batch_concurrent:
             logger.debug('Batch size <= 1, using one-item backend batches')
@@ -4316,6 +4895,10 @@ class MangaTranslator:
                 incompatible_modes.append("upscale only")
             if self.inpaint_only:
                 incompatible_modes.append("inpaint only")
+            if self.detect_only:
+                incompatible_modes.append("detect only")
+            if self.translate_from_boxes:
+                incompatible_modes.append("translate from boxes")
             if self.replace_translation:
                 incompatible_modes.append("replace translation")
             logger.info(f"⚠️  Concurrent pipeline disabled: current modes [{', '.join(incompatible_modes)}] do not support concurrent processing")
@@ -4973,9 +5556,16 @@ class MangaTranslator:
 
                 # --- 阶段2: 翻译 ---
                 logger.info("[Stage] Preprocessing completed; starting translation")
-                if self.colorize_only or self.upscale_only or self.inpaint_only:
-                    # 特殊情况：仅上色/仅超分/仅修复模式，跳过翻译
-                    mode_name = "Colorize Only" if self.colorize_only else ("Upscale Only" if self.upscale_only else "Inpaint Only")
+                if self.colorize_only or self.upscale_only or self.inpaint_only or self.detect_only:
+                    # 特殊情况：仅上色/仅超分/仅修复/仅检测模式，跳过翻译
+                    if self.colorize_only:
+                        mode_name = "Colorize Only"
+                    elif self.upscale_only:
+                        mode_name = "Upscale Only"
+                    elif self.inpaint_only:
+                        mode_name = "Inpaint Only"
+                    else:
+                        mode_name = "Detect Only"
                     logger.info(f"{mode_name} mode: Skipping translation and rendering stages.")
                     translated_contexts = preprocessed_contexts
                 elif is_template_save_mode:
@@ -4991,6 +5581,43 @@ class MangaTranslator:
                         raise
 
                 # --- 阶段3: 渲染和保存 ---
+                # 特殊情况：仅检测模式（跳过修补/渲染，只保存检测框与掩码缓存到 JSON）
+                if self.detect_only:
+                    logger.info("Detect Only mode: Skipping rendering, saving detected boxes to JSON.")
+                    for ctx, config in translated_contexts:
+                        if getattr(ctx, 'translation_error', None):
+                            results.append(ctx)
+                            await report_completed_image_progress()
+                            continue
+                        try:
+                            image_name = getattr(ctx, 'image_name', None)
+                            if not image_name:
+                                raise IOError("Missing image path for detect-only JSON save")
+                            save_ok = self._save_text_to_file(image_name, ctx, config)
+                            if not save_ok:
+                                raise IOError(f"Failed to save detection JSON for {os.path.basename(image_name)}")
+                            ctx.success = True
+                            # 返回原图路径以便任务完成后直接在编辑器中打开进行人工修框
+                            ctx.output_path = image_name
+                        except Exception as save_err:
+                            logger.error(
+                                f"Error saving detection JSON for {os.path.basename(getattr(ctx, 'image_name', '') or '')}: {save_err}"
+                            )
+                            ctx = self._mark_context_failure(ctx, save_err, stage='saving')
+                        results.append(ctx)
+                        await report_completed_image_progress()
+                        self._cleanup_context_memory(ctx, keep_result=False)
+
+                    if current_batch_images:
+                        for image, _ in current_batch_images:
+                            if hasattr(image, 'close'):
+                                try:
+                                    image.close()
+                                except Exception:
+                                    pass
+
+                    continue
+
                 # 特殊情况：导出原文模式（跳过渲染，只保存JSON和导出原文）
                 if is_template_save_mode:
                     logger.info("Template+SaveText mode: Skipping rendering, exporting original text only.")
@@ -5116,6 +5743,8 @@ class MangaTranslator:
         
         ctx = Context()
         ctx.input = image
+        if hasattr(image, 'name') and image.name:
+            ctx.image_name = image.name
         ctx.result = None
         
         # 保存原始输入图片用于调试
@@ -5159,15 +5788,17 @@ class MangaTranslator:
                         upscaler_kwargs['tile_size'] = config.upscale.tile_size
                 await prepare_upscaling(config.upscale.upscaler, **upscaler_kwargs)
             
-            await prepare_detection(config.detector.detector)
-            
-            await prepare_ocr(config.ocr.ocr, self.device)
-            if self._needs_standalone_48px_text_color(config):
-                await prepare_text_color(TextColorMode.ocr48px, self.device)
-            
-            await prepare_inpainting(config.inpainter.inpainter, self.device)
-            
-            await prepare_translation(config.translator.translator_gen)
+            if not self.translate_from_boxes:
+                await prepare_detection(config.detector.detector)
+
+            if not self.detect_only:
+                await prepare_ocr(config.ocr.ocr, self.device)
+                if self._needs_standalone_48px_text_color(config):
+                    await prepare_text_color(TextColorMode.ocr48px, self.device)
+
+                await prepare_inpainting(config.inpainter.inpainter, self.device)
+
+                await prepare_translation(config.translator.translator_gen)
             
             if config.colorizer.colorizer != Colorizer.none:
                 await prepare_colorization(config.colorizer.colorizer)
@@ -5236,6 +5867,14 @@ class MangaTranslator:
             await self._report_progress('upscale-only-complete', True)
             # 不在这里清理，让调用方在保存JSON后统一清理
             return ctx
+
+        # --- Detect Only Mode Check (for batch processing) ---
+        if self.detect_only:
+            return await self._run_detect_only_preprocess(config, ctx)
+
+        # --- Translate from Existing Boxes Mode Check ---
+        if self.translate_from_boxes:
+            return await self._run_translate_from_boxes_preprocess(config, ctx)
 
         # --- Inpaint Only Mode Check (for batch processing) ---
         if self.inpaint_only:

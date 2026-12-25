@@ -101,6 +101,16 @@ def _skip_decision(
             )
         return None
 
+    if getattr(translator, "detect_only", False):
+        existing_json = find_json_path(image_path)
+        if existing_json and os.path.exists(existing_json):
+            return SkipDecision(
+                reason="existing_detected_json",
+                message=f"Detection JSON already exists: {os.path.basename(existing_json)}",
+                output_path=image_path,
+            )
+        return None
+
     output_path = translator._calculate_output_path(image_path, save_info)
     if not os.path.exists(output_path):
         return None
@@ -111,6 +121,7 @@ def _skip_decision(
         and not translator.colorize_only
         and not translator.upscale_only
         and not translator.inpaint_only
+        and not getattr(translator, "detect_only", False)
         and not translator.replace_translation
         and translator_type
         in {
