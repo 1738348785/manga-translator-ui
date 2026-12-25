@@ -859,6 +859,13 @@ async def dispatch(
             )
             if region is not None:
                 region.is_block_box = True
+                subs = getattr(txtln, 'sub_textlines', None) or []
+                if len(subs) >= 2:
+                    region.sub_lines = [
+                        np.asarray(sq.pts, dtype=np.float64).tolist()
+                        for sq in subs
+                        if getattr(sq, 'pts', None) is not None
+                    ]
                 detected_dir = getattr(txtln, 'detected_direction', None)
                 if detected_dir in ('h', 'v'):
                     region.detected_direction = detected_dir
