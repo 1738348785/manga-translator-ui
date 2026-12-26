@@ -1,0 +1,485 @@
+"""Standard MCP (Model Context Protocol) stdio server for Manga Translator UI.
+
+Runs with zero extra third-party dependencies using newline-delimited UTF-8
+JSON-RPC 2.0 over stdin/stdout, isolating stdout at the OS file-descriptor level
+so logs, ``colorama``, ``tqdm``, OpenCV, or Qt can never corrupt protocol frames.
+
+Usage::
+
+    python -m manga_translator.mcp_server
+    python -m manga_translator.mcp_server --allowed-roots "D:/manga"
+    python -m manga_translator.mcp_server --print-config
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sys
+from typing import Any, BinaryIO, Dict, List, Optional, Sequence
+
+# Ordered newest-first for MCP initialize version negotiation.
+SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+)
+
+SERVER_NAME = "manga-translator-ui"
+SERVER_INSTRUCTIONS = (
+    "Manga Translator UI headless tools for inspecting, proofreading, editing, and "
+    "re-rendering local manga translation projects without loading GPU models. "
+    "Typical workflow: (1) list_pages to see all pages and status; "
+    "(2) get_book_texts to proofread terminology and character names across the whole book; "
+    "(3) inspect_page to view structured regions and a numbered (#0, #1, ...) overlay preview; "
+    "(4) edit_regions to atomically update/delete/add regions in _translations.json; "
+    "(5) rerender_page to regenerate the output image from the existing inpainted base."
+)
+
+# JSON-RPC 2.0 standard error codes
+ERR_PARSE_ERROR = -32700
+ERR_INVALID_REQUEST = -32600
+ERR_METHOD_NOT_FOUND = -32601
+ERR_INVALID_PARAMS = -32602
+ERR_INTERNAL_ERROR = -32603
+
+_MCP_LOG_LEVEL_MAP: Dict[str, int] = {
+    "DEBUG": logging.DEBUG,
+    "INFO": logging.INFO,
+    "NOTICE": logging.INFO,
+    "WARNING": logging.WARNING,
+    "ERROR": logging.ERROR,
+    "CRITICAL": logging.CRITICAL,
+    "ALERT": logging.CRITICAL,
+    "EMERGENCY": logging.CRITICAL,
+}
+
+logger = logging.getLogger("manga_translator.mcp_server")
+
+
+def _read_project_version() -> str:
+    version_file = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "packaging", "VERSION")
+    )
+    try:
+        with open(version_file, "r", encoding="utf-8") as handle:
+            text = handle.read().strip()
+            if text:
+                return text
+    except OSError:
+        pass
+    return "0.0.0"
+
+
+def _is_valid_request_id(req_id: Any) -> bool:
+    """MCP forbids null/bool/container request IDs (must be str or int)."""
+    return isinstance(req_id, (str, int)) and not isinstance(req_id, bool)
+
+
+def _jsonrpc_result(req_id: Any, result: Dict[str, Any]) -> Dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def _jsonrpc_error(
+    req_id: Any,
+    code: int,
+    message: str,
+    data: Optional[Any] = None,
+) -> Dict[str, Any]:
+    err: Dict[str, Any] = {"code": int(code), "message": str(message)}
+    if data is not None:
+        err["data"] = data
+    return {"jsonrpc": "2.0", "id": req_id, "error": err}
+
+
+def _tool_error_types() -> tuple[type[BaseException], ...]:
+    types: list[type[BaseException]] = [
+        ValueError,
+        TypeError,
+        OverflowError,
+        FileNotFoundError,
+        PermissionError,
+        RuntimeError,
+        OSError,
+    ]
+    try:
+        import cv2
+
+        types.append(cv2.error)
+    except Exception:
+        pass
+    try:
+        from PIL import Image
+
+        types.append(Image.DecompressionBombError)
+    except Exception:
+        pass
+    return tuple(types)
+
+
+class MangaTranslatorMcpServer:
+    """Pure protocol handler for MCP JSON-RPC 2.0 requests backed by ``AgentPageService``."""
+
+    def __init__(
+        self,
+        service: Any,
+        *,
+        version: Optional[str] = None,
+        max_inline_image_side: int = 1600,
+    ) -> None:
+        self.service = service
+        self.version = version or _read_project_version()
+        self.max_inline_image_side = int(max_inline_image_side)
+        self.initialized = False
+        self.negotiated_protocol_version: Optional[str] = None
+
+    def handle_message(self, message: Any) -> Optional[Dict[str, Any]]:
+        """Process one decoded JSON-RPC message.
+
+        Returns a JSON-RPC response dict for requests and malformed messages,
+        or ``None`` for valid notifications (valid JSON-RPC 2.0 with no ``id``).
+        """
+        if not isinstance(message, dict):
+            return _jsonrpc_error(None, ERR_INVALID_REQUEST, "JSON-RPC message must be an object")
+
+        has_id = "id" in message
+        req_id = message.get("id")
+        method = message.get("method")
+        params = message.get("params")
+
+        if message.get("jsonrpc") != "2.0" or not isinstance(method, str) or not method:
+            safe_id = req_id if (has_id and _is_valid_request_id(req_id)) else None
+            return _jsonrpc_error(safe_id, ERR_INVALID_REQUEST, "Invalid JSON-RPC 2.0 request")
+
+        # Valid notifications carry no "id" and MUST NOT receive a response.
+        if not has_id:
+            self._handle_notification(method, params)
+            return None
+
+        if not _is_valid_request_id(req_id):
+            return _jsonrpc_error(
+                None,
+                ERR_INVALID_REQUEST,
+                "JSON-RPC request 'id' must be a non-null string or integer",
+            )
+
+        if params is not None and not isinstance(params, dict):
+            return _jsonrpc_error(req_id, ERR_INVALID_PARAMS, "params must be an object")
+        params_dict: Dict[str, Any] = params or {}
+
+        try:
+            if method == "initialize":
+                return _jsonrpc_result(req_id, self._handle_initialize(params_dict))
+            if method == "ping":
+                return _jsonrpc_result(req_id, {})
+            if method == "tools/list":
+                return _jsonrpc_result(req_id, {"tools": self.service.tool_definitions()})
+            if method == "tools/call":
+                return self._handle_tools_call(req_id, params_dict)
+            if method == "resources/list":
+                return _jsonrpc_result(req_id, {"resources": []})
+            if method == "resources/templates/list":
+                return _jsonrpc_result(req_id, {"resourceTemplates": []})
+            if method == "prompts/list":
+                return _jsonrpc_result(req_id, {"prompts": []})
+            if method == "logging/setLevel":
+                return self._handle_set_log_level(req_id, params_dict)
+            return _jsonrpc_error(req_id, ERR_METHOD_NOT_FOUND, f"Method not found: {method}")
+        except Exception as exc:
+            logger.exception("Unhandled error handling MCP method %s", method)
+            return _jsonrpc_error(req_id, ERR_INTERNAL_ERROR, str(exc))
+
+    def _handle_notification(self, method: str, params: Any) -> None:
+        if method == "notifications/initialized":
+            self.initialized = True
+            logger.info("MCP client initialized (protocol=%s)", self.negotiated_protocol_version)
+        elif method == "notifications/cancelled":
+            logger.debug("MCP client sent cancellation notification: %s", params)
+
+    def _handle_initialize(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        requested = params.get("protocolVersion")
+        if isinstance(requested, str) and requested in SUPPORTED_PROTOCOL_VERSIONS:
+            negotiated = requested
+        else:
+            negotiated = SUPPORTED_PROTOCOL_VERSIONS[0]
+        self.negotiated_protocol_version = negotiated
+        return {
+            "protocolVersion": negotiated,
+            "capabilities": {
+                "tools": {"listChanged": False},
+                "logging": {},
+            },
+            "serverInfo": {
+                "name": SERVER_NAME,
+                "version": self.version,
+            },
+            "instructions": SERVER_INSTRUCTIONS,
+        }
+
+    def _handle_set_log_level(self, req_id: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        raw_level = params.get("level")
+        if not isinstance(raw_level, str) or not raw_level.strip():
+            return _jsonrpc_error(
+                req_id, ERR_INVALID_PARAMS, "logging/setLevel requires string 'level'"
+            )
+        level = _MCP_LOG_LEVEL_MAP.get(raw_level.strip().upper())
+        if level is None:
+            return _jsonrpc_error(
+                req_id,
+                ERR_INVALID_PARAMS,
+                f"Invalid log level: {raw_level!r}",
+            )
+        for logger_name in ("", "manga_translator", "manga-translator"):
+            logging.getLogger(logger_name).setLevel(level)
+        return _jsonrpc_result(req_id, {})
+
+    def _handle_tools_call(self, req_id: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        tool_name = params.get("name")
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            return _jsonrpc_error(req_id, ERR_INVALID_PARAMS, "tools/call requires string 'name'")
+        arguments = params.get("arguments")
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            return _jsonrpc_error(req_id, ERR_INVALID_PARAMS, "tools/call 'arguments' must be an object")
+
+        known_tools = {tool["name"] for tool in self.service.tool_definitions()}
+        if tool_name not in known_tools:
+            return _jsonrpc_error(req_id, ERR_INVALID_PARAMS, f"Unknown tool: {tool_name}")
+
+        try:
+            raw_result = self.service.call_tool(tool_name, arguments)
+        except _tool_error_types() as exc:
+            return _jsonrpc_result(
+                req_id,
+                {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": f"Error ({type(exc).__name__}): {exc}",
+                        }
+                    ],
+                    "isError": True,
+                },
+            )
+
+        payload = dict(raw_result) if isinstance(raw_result, dict) else {"result": raw_result}
+        image_paths = payload.pop("_mcp_image_paths", None)
+
+        content: List[Dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": json.dumps(payload, ensure_ascii=False, indent=2),
+            }
+        ]
+
+        if isinstance(image_paths, list) and image_paths:
+            from manga_translator.agent_service import encode_image_preview_base64
+
+            for img_path in image_paths:
+                if not isinstance(img_path, str) or not os.path.isfile(img_path):
+                    continue
+                try:
+                    encoded = encode_image_preview_base64(
+                        img_path, max_side=self.max_inline_image_side
+                    )
+                    content.append(
+                        {
+                            "type": "image",
+                            "data": encoded["data_base64"],
+                            "mimeType": encoded["mime_type"],
+                        }
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to encode inline MCP image %s: %s", img_path, exc)
+
+        return _jsonrpc_result(req_id, {"content": content, "isError": False})
+
+    def serve_streams(self, in_stream: BinaryIO, out_stream: BinaryIO) -> int:
+        """Read newline-delimited UTF-8 JSON-RPC messages from ``in_stream`` and write responses to ``out_stream``."""
+        while True:
+            raw_line = in_stream.readline()
+            if not raw_line:
+                break
+            line_bytes = raw_line.strip()
+            if not line_bytes:
+                continue
+
+            try:
+                text = line_bytes.decode("utf-8-sig")
+                message = json.loads(text)
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._write_frame(
+                    out_stream,
+                    _jsonrpc_error(None, ERR_PARSE_ERROR, f"Parse error: {exc}"),
+                )
+                continue
+
+            response = self.handle_message(message)
+            if response is not None:
+                self._write_frame(out_stream, response)
+        return 0
+
+    @staticmethod
+    def _write_frame(out_stream: BinaryIO, payload: Dict[str, Any]) -> None:
+        encoded = (
+            json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        out_stream.write(encoded)
+        out_stream.flush()
+
+
+def build_client_config_snippet(
+    *,
+    allowed_roots: Optional[Sequence[str]] = None,
+    config_path: Optional[str] = None,
+    output_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build a ready-to-paste ``mcpServers`` JSON snippet for external MCP clients."""
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    args = ["-m", "manga_translator.mcp_server"]
+    if allowed_roots:
+        args.append("--allowed-roots")
+        args.extend(os.path.abspath(r) for r in allowed_roots)
+    if config_path:
+        args.extend(["--config", os.path.abspath(config_path)])
+    if output_dir:
+        args.extend(["--output-dir", os.path.abspath(output_dir)])
+    return {
+        "mcpServers": {
+            SERVER_NAME: {
+                "command": sys.executable,
+                "args": args,
+                "cwd": repo_root,
+                "env": {
+                    "PYTHONUTF8": "1",
+                    "QT_QPA_PLATFORM": "offscreen",
+                },
+            }
+        }
+    }
+
+
+def _configure_stderr_logging(level_name: str) -> None:
+    level = getattr(logging, str(level_name or "WARNING").upper(), logging.WARNING)
+    root_logger = logging.getLogger()
+    root_logger.handlers.clear()
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s - %(levelname)s - [%(name)s] - %(message)s")
+    )
+    root_logger.addHandler(handler)
+    root_logger.setLevel(level)
+    logging.getLogger("manga-translator").setLevel(level)
+    logging.getLogger("manga_translator").setLevel(level)
+
+
+def _isolate_protocol_stdout() -> BinaryIO:
+    """Duplicate fd 1 for clean MCP protocol output and redirect fd 1 + sys.stdout to stderr."""
+    # Deinit colorama if manga_translator.__init__ wrapped sys.stdout before main() ran.
+    colorama_mod = sys.modules.get("colorama")
+    if colorama_mod is not None and hasattr(colorama_mod, "deinit"):
+        try:
+            colorama_mod.deinit()
+        except Exception:
+            pass
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
+    try:
+        raw_stdout = sys.__stdout__ if sys.__stdout__ is not None else sys.stdout
+        raw_stderr = sys.__stderr__ if sys.__stderr__ is not None else sys.stderr
+        stdout_fd = raw_stdout.fileno()
+        stderr_fd = raw_stderr.fileno()
+        protocol_fd = os.dup(stdout_fd)
+        os.dup2(stderr_fd, stdout_fd)
+        sys.stdout = sys.stderr
+        return os.fdopen(protocol_fd, "wb", buffering=0)
+    except Exception:
+        out_bin = getattr(sys.stdout, "buffer", sys.stdout)
+        sys.stdout = sys.stderr
+        return out_bin  # type: ignore[return-value]
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="python -m manga_translator.mcp_server",
+        description="Run the Manga Translator UI MCP stdio server.",
+    )
+    parser.add_argument(
+        "--allowed-roots",
+        nargs="+",
+        default=None,
+        help="Restrict file access to these root directories (also via MTU_MCP_ALLOWED_ROOTS).",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Default Manga Translator UI config JSON path (also via MTU_MCP_CONFIG_PATH).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Default output directory for rendered images (also via MTU_MCP_OUTPUT_DIR).",
+    )
+    parser.add_argument(
+        "--log-level",
+        default="WARNING",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+        help="Stderr logging verbosity (default: WARNING).",
+    )
+    parser.add_argument(
+        "--print-config",
+        action="store_true",
+        help="Print a ready-to-paste MCP client configuration JSON snippet and exit.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    if args.print_config:
+        snippet = build_client_config_snippet(
+            allowed_roots=args.allowed_roots,
+            config_path=args.config,
+            output_dir=args.output_dir,
+        )
+        encoded = (json.dumps(snippet, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        out_buf = getattr(sys.stdout, "buffer", None)
+        if out_buf is not None:
+            out_buf.write(encoded)
+            out_buf.flush()
+        else:
+            sys.stdout.write(encoded.decode("utf-8"))
+            sys.stdout.flush()
+        return 0
+
+    # Isolate stdout BEFORE importing agent_service / tqdm / Qt.
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    os.environ.setdefault("TQDM_DISABLE", "1")
+    protocol_out = _isolate_protocol_stdout()
+    _configure_stderr_logging(args.log_level)
+
+    from manga_translator.agent_service import AgentPageService
+
+    service = AgentPageService.from_env(
+        allowed_roots=args.allowed_roots,
+        default_config_path=args.config,
+        default_output_dir=args.output_dir,
+    )
+    server = MangaTranslatorMcpServer(service)
+    try:
+        return server.serve_streams(sys.stdin.buffer, protocol_out)
+    finally:
+        try:
+            protocol_out.close()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
