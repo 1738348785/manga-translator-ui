@@ -1980,6 +1980,7 @@ class MainAppLogic(QObject):
         origin: str = "editor",
         folder_map: Optional[Dict[str, Optional[str]]] = None,
         force_overwrite: bool = True,
+        force_save_text: bool = True,
     ) -> bool:
         """针对指定文件列表以一次性流程模式启动后台任务，不改写全局配置与主页文件列表。"""
         import copy
@@ -2043,6 +2044,8 @@ class MainAppLogic(QObject):
         apply_workflow_mode_to_cli(task_config, workflow_mode)
         if force_overwrite:
             task_config.setdefault("cli", {})["overwrite"] = True
+        if force_save_text:
+            task_config.setdefault("cli", {})["save_text"] = True
 
         task_settings = AppSettings.model_validate(task_config)
         try:
@@ -2070,7 +2073,7 @@ class MainAppLogic(QObject):
         }
         for path in unique_files:
             key = self._path_key(path)
-            if key in provided_by_key:
+            if provided_by_key.get(key) is not None:
                 effective_folder_map[path] = provided_by_key[key]
             elif key in existing_by_key:
                 effective_folder_map[path] = existing_by_key[key]

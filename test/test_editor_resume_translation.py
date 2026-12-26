@@ -28,6 +28,7 @@ def test_start_workflow_task_for_files_is_isolated_from_global_config(tmp_path):
     cfg = AppSettings()
     cfg.cli.detect_only = True
     cfg.cli.overwrite = False
+    cfg.cli.save_text = False
     cfg.app.last_output_path = str(out_dir)
 
     started = []
@@ -52,7 +53,10 @@ def test_start_workflow_task_for_files_is_isolated_from_global_config(tmp_path):
         _active_task_origin="main",
         _active_task_mode=None,
         source_files=["D:/original_main_list.png"],
-        file_to_folder_map={"D:/original_main_list.png": "D:/"},
+        file_to_folder_map={
+            "D:/original_main_list.png": "D:/",
+            str(img_b): str(tmp_path / "main_folder"),
+        },
         _path_key=MainAppLogic._path_key,
         _ui_log=lambda *a, **kw: None,
         _t=lambda key, **kw: key,
@@ -67,7 +71,7 @@ def test_start_workflow_task_for_files_is_isolated_from_global_config(tmp_path):
         [str(img_a), str(img_a), str(img_b)],
         WorkflowMode.TRANSLATE_FROM_BOXES,
         origin="editor",
-        folder_map={str(img_a): str(tmp_path)},
+        folder_map={str(img_a): str(tmp_path), str(img_b): None},
         force_overwrite=True,
     )
 
@@ -79,15 +83,21 @@ def test_start_workflow_task_for_files_is_isolated_from_global_config(tmp_path):
     assert task_cfg["cli"]["detect_only"] is False
     assert task_cfg["cli"]["translate_from_boxes"] is True
     assert task_cfg["cli"]["overwrite"] is True
+    assert task_cfg["cli"]["save_text"] is True
     assert folder_map[files[0]] == str(tmp_path)
-    assert folder_map[files[1]] is None
+    # Explicit None in folder_map must fall back to MainAppLogic.file_to_folder_map.
+    assert folder_map[files[1]] == str(tmp_path / "main_folder")
 
     # Global config, main file list, and main folder map remain untouched.
     assert cfg.cli.detect_only is True
     assert cfg.cli.translate_from_boxes is False
     assert cfg.cli.overwrite is False
+    assert cfg.cli.save_text is False
     assert logic.source_files == ["D:/original_main_list.png"]
-    assert logic.file_to_folder_map == {"D:/original_main_list.png": "D:/"}
+    assert logic.file_to_folder_map == {
+        "D:/original_main_list.png": "D:/",
+        str(img_b): str(tmp_path / "main_folder"),
+    }
     assert logic._active_task_origin == "editor"
     assert logic._active_task_mode is WorkflowMode.TRANSLATE_FROM_BOXES
 
@@ -177,6 +187,7 @@ def test_editor_view_resume_actions_auto_save_and_collect_detected_pages(tmp_pat
     saves = []
     launched = []
     info_toasts = []
+    pending_reloads = []
     is_dirty = {"value": True}
 
     stub = SimpleNamespace(
@@ -187,6 +198,9 @@ def test_editor_view_resume_actions_auto_save_and_collect_detected_pages(tmp_pat
         ),
         controller=SimpleNamespace(
             export_service=SimpleNamespace(has_unsaved_changes=lambda: is_dirty["value"]),
+            document_service=SimpleNamespace(
+                mark_pending_reload=lambda paths: pending_reloads.append(list(paths))
+            ),
             get_toast_manager=lambda: SimpleNamespace(
                 show_info=lambda msg, dur=3000: info_toasts.append(msg)
             ),
@@ -227,6 +241,7 @@ def test_editor_view_resume_actions_auto_save_and_collect_detected_pages(tmp_pat
     assert launched[0][0] == [str(img_a.resolve())]
     assert launched[0][1] is WorkflowMode.TRANSLATE_FROM_BOXES
     assert launched[0][2]["origin"] == "editor"
+    assert pending_reloads == [[str(img_a.resolve())]]
 
     # 2. Resume all detected pages collects only detect_only pages (img_a, img_c), skipping translated img_b.
     is_dirty["value"] = True
@@ -235,4 +250,59 @@ def test_editor_view_resume_actions_auto_save_and_collect_detected_pages(tmp_pat
     assert len(launched) == 2
     assert launched[1][0] == [str(img_a.resolve()), str(img_c.resolve())]
     assert launched[1][1] is WorkflowMode.TRANSLATE_FROM_BOXES
+    assert pending_reloads[1] == [str(img_a.resolve()), str(img_c.resolve())]
     assert not info_toasts
+
+    # 3. Unmatched files are omitted from editor folder_map so app_logic can fall back.
+    stub.logic._source_folders = {}
+    assert EditorView._collect_editor_folder_map(stub, [str(img_a)]) == {}
+
+
+def test_document_service_reloads_translated_page_when_marked_pending_reload(tmp_path):
+    import threading
+    from desktop_qt_ui.editor.controller_document_service import EditorControllerDocumentService
+
+    img_a = tmp_path / "01.png"
+    Image.fromarray(np.full((16, 16, 3), 255, dtype=np.uint8)).save(img_a)
+
+    reloaded = []
+    dirty = {"value": False}
+    svc = SimpleNamespace(
+        _is_shutdown=False,
+        _prefetch_lock=threading.RLock(),
+        _prefetch_key_versions={},
+        _prefetched_document_versions={},
+        _prefetched_documents={},
+        _desired_prefetch_keys=set(),
+        _prefetch_generation=0,
+        _loading_source_path=None,
+        _pending_reload_keys=set(),
+        model=SimpleNamespace(
+            get_source_image_path=lambda: str(img_a),
+            get_regions=lambda: [{"translation": "旧译文"}],
+            is_detect_only=lambda: False,
+        ),
+        controller=SimpleNamespace(
+            export_service=SimpleNamespace(has_unsaved_changes=lambda: dirty["value"])
+        ),
+        _prefetch_key=EditorControllerDocumentService._prefetch_key,
+        _ensure_prefetch_version_maps=lambda: (svc._prefetch_key_versions, svc._prefetched_document_versions),
+        _is_untranslated_detection_draft=lambda: False,
+        do_load_image=lambda p: reloaded.append(p),
+    )
+
+    # Without pending reload mark, already-translated page is NOT auto-reloaded.
+    EditorControllerDocumentService.on_file_translated(svc, str(img_a))
+    assert reloaded == []
+
+    # With pending reload mark and clean editor, already-translated page IS hot-reloaded once.
+    EditorControllerDocumentService.mark_pending_reload(svc, [str(img_a)])
+    EditorControllerDocumentService.on_file_translated(svc, str(img_a))
+    assert reloaded == [str(img_a)]
+    assert svc._pending_reload_keys == set()
+
+    # If user made new unsaved edits while translating, do not clobber them.
+    dirty["value"] = True
+    EditorControllerDocumentService.mark_pending_reload(svc, [str(img_a)])
+    EditorControllerDocumentService.on_file_translated(svc, str(img_a))
+    assert reloaded == [str(img_a)]
