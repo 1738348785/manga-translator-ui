@@ -245,18 +245,9 @@ class MainAppLogic(QObject):
 
     def _validate_runtime_api_requirements(self, config) -> bool:
         from PyQt6.QtWidgets import QMessageBox
-        cli = getattr(config, "cli", None)
-        if (
-            cli is not None
-            and getattr(cli, "export_from_local_json", False)
-            and (
-                getattr(cli, "generate_and_export", False)
-                or (
-                    getattr(cli, "template", False)
-                    and getattr(cli, "save_text", False)
-                )
-            )
-        ):
+        from manga_translator.workflow_stages import resolve_workflow_plan
+
+        if resolve_workflow_plan(config).local_json_export:
             return True
 
 
@@ -3028,49 +3019,12 @@ class TranslationWorker(QObject):
             }
 
             
-            # 确定翻译流程模式
-            workflow_mode = 'Normal Translation'
-            workflow_tip = ""
-            cli_config = self.config_dict.get('cli', {})
-            if cli_config.get('upscale_only', False):
-                workflow_mode = 'Upscale Only'
-                workflow_tip = 'Tip: Only upscale images, no detection, OCR, translation or rendering'
-            elif cli_config.get('colorize_only', False):
-                workflow_mode = 'Colorize Only'
-                workflow_tip = 'Tip: Only colorize images, no detection, OCR, translation or rendering'
-            elif cli_config.get('generate_and_export', False):
-                workflow_mode = 'Export Translation'
-                tip_key = (
-                    "Tip: Reads existing local JSON and exports translated text only; no detection, OCR, API translation, or JSON write-back"
-                    if cli_config.get("export_from_local_json", False)
-                    else "Tip: After exporting, check manga_translator_work/translations/ for imagename_translated.txt files"
-                )
-                workflow_tip = tip_key
-            elif cli_config.get('template', False):
-                workflow_mode = 'Export Original Text'
-                tip_key = (
-                    "Tip: Reads existing local JSON and exports original text only; no detection, OCR, API translation, or JSON write-back"
-                    if cli_config.get("export_from_local_json", False)
-                    else "Tip: After exporting, manually translate imagename_original.txt in manga_translator_work/originals/, then use 'Import Translation and Render' mode"
-                )
-                workflow_tip = tip_key
-            elif cli_config.get('load_text', False):
-                workflow_mode = 'Import Translation and Render'
-                workflow_tip = 'Tip: Will read TXT files from manga_translator_work/originals/ or translations/ and render (prioritize _original.txt)'
-            elif cli_config.get('detect_only', False):
-                workflow_mode = 'Detect Only'
-                workflow_tip = "Tip: Only detect text boxes and save them to JSON without OCR, translation, inpainting or rendering. Review/edit boxes in Editor, then run 'Translate from Existing Boxes'."
-            elif cli_config.get('translate_from_boxes', False):
-                workflow_mode = 'Translate from Existing Boxes'
-                workflow_tip = 'Tip: Reads saved text boxes from existing JSON (skipping detection) and runs OCR, translation, inpainting and rendering.'
-            elif cli_config.get('inpaint_only', False):
-                workflow_mode = 'Inpaint Only'
-                workflow_tip = 'Tip: Detect text regions and inpaint to output clean images, no translation or rendering'
-            elif cli_config.get('translate_json_only', False):
-                workflow_mode = 'Translate JSON Only'
-                workflow_tip = 'Tip: Requires existing JSON data. The app reads original text from JSON, translates it, writes results back to JSON, and deletes imagename_original.txt after success'
-                 
-                # TXT导入JSON的预处理已经统一到翻译器入口（manga_translator.py），这里不再需要
+            # 确定翻译流程模式（统一由 workflow_stages 解析）
+            from manga_translator.workflow_stages import resolve_workflow_plan
+
+            workflow_plan = resolve_workflow_plan(self.config_dict)
+            workflow_mode = workflow_plan.spec.label_key
+            workflow_tip = workflow_plan.tip_key
 
             total_images = len(self.files)
             progress_context["detail"] = "处理中"

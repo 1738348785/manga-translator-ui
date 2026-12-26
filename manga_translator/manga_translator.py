@@ -19,6 +19,12 @@ from PIL import Image, ImageFile
 
 from .config import Colorizer, Config, Inpainter, Ocr, Renderer, TextColorMode, Translator
 from .server_paths import normalize_server_resource_path
+from .workflow_stages import (
+    PipelineStage,
+    WorkflowMode,
+    WorkflowPlan,
+    resolve_workflow_plan,
+)
 from .utils import (
     BASE_PATH,
     Context,
@@ -550,6 +556,11 @@ class MangaTranslator:
         
         
         # batch_concurrent 已在初始化时设置并验证
+
+    @property
+    def workflow_plan(self) -> WorkflowPlan:
+        """Resolve the active workflow mode and pipeline stage plan."""
+        return resolve_workflow_plan(self)
         
 
         
@@ -4899,8 +4910,8 @@ class MangaTranslator:
             return plan.merge_results([])
 
         batch_size = batch_size or self.batch_size
-        is_text_export_mode = self.generate_and_export or (self.template and self.save_text)
-        if self.export_from_local_json and is_text_export_mode:
+        workflow = self.workflow_plan
+        if workflow.local_json_export:
             contexts = await self._export_text_from_local_json(
                 images_with_configs,
                 global_offset=processing_offset,
@@ -4935,33 +4946,16 @@ class MangaTranslator:
             )
             return plan.merge_results(contexts)
 
-        is_template_save_mode = self.template and self.save_text
-        has_incompatible_mode = (
-            self.load_text
-            or self.translate_json_only
-            or is_template_save_mode
-            or self.generate_and_export
-            or self.colorize_only
-            or self.upscale_only
-            or self.inpaint_only
-            or self.detect_only
-            or self.translate_from_boxes
-            or self.replace_translation
-        )
-        effective_batch_concurrent = self.batch_concurrent and not has_incompatible_mode
+        is_template_save_mode = workflow.template_export_only
+        has_incompatible_mode = not workflow.supports_concurrent
+        effective_batch_concurrent = self.batch_concurrent and workflow.supports_concurrent
 
         is_hq_translator = False
         first_config = images_with_configs[0][1]
         if first_config and hasattr(first_config.translator, 'translator'):
             translator_type = first_config.translator.translator
             is_hq_translator = translator_type in [Translator.openai_hq, Translator.gemini_hq]
-            is_import_export_mode = (
-                self.load_text
-                or self.template
-                or self.translate_json_only
-                or self.detect_only
-            )
-            if is_hq_translator and not is_import_export_mode and not effective_batch_concurrent:
+            if is_hq_translator and workflow.supports_hq_batch and not effective_batch_concurrent:
                 logger.info(f"Detected high-quality translator {translator_type}; enabling high-quality translation mode")
                 contexts = await self._translate_batch_high_quality(
                     images_with_configs,
@@ -4972,11 +4966,11 @@ class MangaTranslator:
                     skipped_count=skipped_count,
                 )
                 return plan.merge_results(contexts)
-            if is_hq_translator and is_import_export_mode:
+            if is_hq_translator and not workflow.supports_hq_batch:
                 logger.warning("Translation import/export or detect-only mode detected; skipping high-quality translation and using the standard pipeline.")
 
-        if is_template_save_mode or self.detect_only:
-            mode_label = "Detect Only" if self.detect_only else "Template+SaveText"
+        if workflow.force_single_batch:
+            mode_label = "Detect Only" if workflow.mode is WorkflowMode.DETECT_ONLY else "Template+SaveText"
             logger.info(f"{mode_label} mode detected. Using one-item backend batches.")
             batch_size = 1
         elif batch_size <= 1 and not effective_batch_concurrent:
@@ -4984,27 +4978,7 @@ class MangaTranslator:
             batch_size = 1
 
         if self.batch_concurrent and has_incompatible_mode:
-            incompatible_modes = []
-            if self.load_text:
-                incompatible_modes.append("load translation")
-            if self.translate_json_only:
-                incompatible_modes.append("translate JSON only")
-            if is_template_save_mode:
-                incompatible_modes.append("export original text")
-            if self.generate_and_export:
-                incompatible_modes.append("export translation")
-            if self.colorize_only:
-                incompatible_modes.append("colorize only")
-            if self.upscale_only:
-                incompatible_modes.append("upscale only")
-            if self.inpaint_only:
-                incompatible_modes.append("inpaint only")
-            if self.detect_only:
-                incompatible_modes.append("detect only")
-            if self.translate_from_boxes:
-                incompatible_modes.append("translate from boxes")
-            if self.replace_translation:
-                incompatible_modes.append("replace translation")
+            incompatible_modes = list(workflow.active_concurrent_block_labels)
             logger.info(f"⚠️  Concurrent pipeline disabled: current modes [{', '.join(incompatible_modes)}] do not support concurrent processing")
 
         if effective_batch_concurrent:
@@ -5660,17 +5634,9 @@ class MangaTranslator:
 
                 # --- 阶段2: 翻译 ---
                 logger.info("[Stage] Preprocessing completed; starting translation")
-                if self.colorize_only or self.upscale_only or self.inpaint_only or self.detect_only:
+                if workflow.skip_translation_and_render:
                     # 特殊情况：仅上色/仅超分/仅修复/仅检测模式，跳过翻译
-                    if self.colorize_only:
-                        mode_name = "Colorize Only"
-                    elif self.upscale_only:
-                        mode_name = "Upscale Only"
-                    elif self.inpaint_only:
-                        mode_name = "Inpaint Only"
-                    else:
-                        mode_name = "Detect Only"
-                    logger.info(f"{mode_name} mode: Skipping translation and rendering stages.")
+                    logger.info(f"{workflow.spec.label_key} mode: Skipping translation and rendering stages.")
                     translated_contexts = preprocessed_contexts
                 elif is_template_save_mode:
                     # 特殊情况：导出原文模式，跳过翻译
@@ -5795,7 +5761,7 @@ class MangaTranslator:
                                 self._set_image_context(config, ctx.input)
                         
                         # Colorize/Upscale/Inpaint Only Mode: Skip rendering pipeline
-                        if not self.colorize_only and not self.upscale_only and not self.inpaint_only:
+                        if workflow.has_stage(PipelineStage.RENDER):
                             ctx = await self._complete_translation_pipeline(ctx, config)
                         if save_info and ctx.result:
                             try:
@@ -5863,6 +5829,7 @@ class MangaTranslator:
                 logger.error(f"Error saving input.png debug image: {e}")
                 logger.debug(f"Exception details: {traceback.format_exc()}")
 
+        workflow = self.workflow_plan
         # preload and download models (not strictly necessary, remove to lazy load)
         if self.models_ttl == 0 and not self._models_loaded:
             logger.info('Loading models')
@@ -5871,7 +5838,7 @@ class MangaTranslator:
             await asyncio.sleep(0)
             self._check_cancelled()
             
-            if config.upscale.upscale_ratio:
+            if config.upscale.upscale_ratio and workflow.has_stage(PipelineStage.UPSCALE):
                 # 传递超分配置参数
                 upscaler_kwargs = {}
                 if config.upscale.upscaler == 'realcugan':
@@ -5892,19 +5859,21 @@ class MangaTranslator:
                         upscaler_kwargs['tile_size'] = config.upscale.tile_size
                 await prepare_upscaling(config.upscale.upscaler, **upscaler_kwargs)
             
-            if not self.translate_from_boxes:
+            if workflow.has_stage(PipelineStage.DETECT):
                 await prepare_detection(config.detector.detector)
 
-            if not self.detect_only:
+            if workflow.has_stage(PipelineStage.OCR):
                 await prepare_ocr(config.ocr.ocr, self.device)
-                if self._needs_standalone_48px_text_color(config):
-                    await prepare_text_color(TextColorMode.ocr48px, self.device)
+            if workflow.has_stage(PipelineStage.TEXT_COLOR) and self._needs_standalone_48px_text_color(config):
+                await prepare_text_color(TextColorMode.ocr48px, self.device)
 
+            if workflow.has_stage(PipelineStage.INPAINT):
                 await prepare_inpainting(config.inpainter.inpainter, self.device)
 
+            if workflow.has_stage(PipelineStage.TRANSLATE):
                 await prepare_translation(config.translator.translator_gen)
             
-            if config.colorizer.colorizer != Colorizer.none:
+            if config.colorizer.colorizer != Colorizer.none and workflow.has_stage(PipelineStage.COLORIZE):
                 await prepare_colorization(config.colorizer.colorizer)
             
             self._models_loaded = True  # 标记模型已加载
@@ -7472,7 +7441,7 @@ class MangaTranslator:
                             self._set_image_context(config, ctx.input)
                     
                     # Colorize/Upscale/Inpaint Only Mode: Skip rendering pipeline
-                    if not self.colorize_only and not self.upscale_only and not self.inpaint_only:
+                    if self.workflow_plan.has_stage(PipelineStage.RENDER):
                         ctx = await self._complete_translation_pipeline(ctx, config)
                     
                     # --- BEGIN SAVE LOGIC ---

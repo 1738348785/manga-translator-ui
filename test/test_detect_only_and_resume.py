@@ -30,6 +30,22 @@ from manga_translator.utils.box_workflow import (
 from manga_translator.utils.path_manager import get_json_path
 
 
+@pytest.fixture(autouse=True)
+def _mock_model_preloads(monkeypatch):
+    import manga_translator.manga_translator as mt_mod
+
+    for fn_name in (
+        "prepare_detection",
+        "prepare_ocr",
+        "prepare_text_color",
+        "prepare_inpainting",
+        "prepare_translation",
+        "prepare_upscaling",
+        "prepare_colorization",
+    ):
+        monkeypatch.setattr(mt_mod, fn_name, AsyncMock())
+
+
 def _make_rect_pts(x0: float, y0: float, x1: float, y1: float) -> np.ndarray:
     return np.array(
         [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
