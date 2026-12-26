@@ -1121,6 +1121,260 @@ WINDOWS_ROCM_AVAILABLE_GFX_EXTRAS = frozenset({
     "gfx1030", "gfx1031", "gfx1032", "gfx1033", "gfx1034", "gfx1035", "gfx1036",
     "gfx908", "gfx90a",
 })
+ROCM_GFX_FAMILY_PACKAGES = {
+    "gfx1100": ("gfx110x",),
+    "gfx1101": ("gfx110x",),
+    "gfx1102": ("gfx110x",),
+    "gfx1103": ("gfx110x",),
+    "gfx1150": ("gfx115x",),
+    "gfx1151": ("gfx115x",),
+    "gfx1152": ("gfx115x",),
+    "gfx1153": ("gfx115x",),
+    "gfx1200": ("gfx12-0",),
+    "gfx1201": ("gfx12-0",),
+}
+ROCM_DEVICE_PACKAGE_PREFIXES = (
+    "amd-torch-device-",
+    "amd-torchvision-device-",
+    "rocm-sdk-device-",
+)
+ROCM_FAMILY_TAGS = frozenset(
+    tag for tags in ROCM_GFX_FAMILY_PACKAGES.values() for tag in tags
+)
+
+
+def normalize_rocm_gfx_arch(raw_arch):
+    """把 gcnArchName（如 'gfx1103:xnack-'）规范化为纯架构名（如 'gfx1103'）。"""
+    import re
+    base = (raw_arch or "").strip().lower().split(":", 1)[0]
+    return base if re.fullmatch(r"gfx[0-9a-z]+", base) else None
+
+
+def detect_local_rocm_gfx_archs():
+    """在子进程中枚举本机全部可见 AMD ROCm GPU 的真实 gcnArchName 列表。
+
+    临时清除 HIP/ROCR/CUDA 可见设备过滤变量，确保双 A 卡（独显 + 核显）
+    同时被识别，避免误删另一张卡的架构包。检测失败或非 ROCm 环境返回空列表。
+    """
+    code = """
+import torch
+if not (getattr(torch.version, 'hip', None) and torch.cuda.is_available()):
+    raise SystemExit(0)
+archs = []
+for idx in range(torch.cuda.device_count()):
+    props = torch.cuda.get_device_properties(idx)
+    arch = getattr(props, 'gcnArchName', '') or ''
+    if arch:
+        archs.append(arch)
+print('\\n'.join(archs))
+"""
+    clean_env = os.environ.copy()
+    for var in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+        clean_env.pop(var, None)
+    try:
+        result = subprocess.run(
+            [python, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=PYTORCH_DETECTION_TIMEOUT,
+            encoding="utf-8",
+            errors="ignore",
+            env=clean_env,
+        )
+    except Exception:
+        return []
+    if result.returncode != 0:
+        return []
+    archs = []
+    for line in result.stdout.splitlines():
+        normalized = normalize_rocm_gfx_arch(line)
+        if normalized and normalized not in archs:
+            archs.append(normalized)
+    return sorted(archs)
+
+
+def list_installed_rocm_device_packages():
+    """返回当前环境中已安装的 ROCm 按架构拆分包名列表（小写规范化）。"""
+    import importlib.metadata
+
+    def _normalize_pkg_name(name):
+        return (name or "").strip().lower().replace("_", "-")
+
+    pkgs = []
+    try:
+        if os.path.abspath(python) == os.path.abspath(sys.executable):
+            raw_names = [
+                dist.metadata.get("Name") or ""
+                for dist in importlib.metadata.distributions()
+            ]
+        else:
+            res = subprocess.run(
+                [
+                    python,
+                    "-c",
+                    "import importlib.metadata as m; "
+                    "print('\\n'.join((d.metadata.get('Name') or '') for d in m.distributions()))",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                encoding="utf-8",
+                errors="ignore",
+            )
+            if res.returncode != 0:
+                return []
+            raw_names = res.stdout.splitlines()
+        seen = set()
+        for raw in raw_names:
+            name = _normalize_pkg_name(raw)
+            if name and name not in seen and name.startswith(ROCM_DEVICE_PACKAGE_PREFIXES):
+                seen.add(name)
+                pkgs.append(name)
+    except Exception:
+        return []
+    return sorted(pkgs)
+
+
+def has_multiple_rocm_device_packages(installed_packages=None):
+    """判断是否安装了多套 AMD ROCm 单芯片架构包（常见于离线多架构便携包）。"""
+    pkgs = (
+        list_installed_rocm_device_packages()
+        if installed_packages is None
+        else installed_packages
+    )
+    chip_tags = set()
+    for pkg in pkgs:
+        norm = (pkg or "").strip().lower().replace("_", "-")
+        for prefix in ROCM_DEVICE_PACKAGE_PREFIXES:
+            if norm.startswith(prefix):
+                tag = norm[len(prefix):]
+                if tag and tag not in ROCM_FAMILY_TAGS:
+                    chip_tags.add(tag)
+                break
+    return len(chip_tags) > 1
+
+
+def find_redundant_rocm_device_packages(installed_packages, local_gfx_archs):
+    """计算可安全卸载的非本机 AMD ROCm 架构包列表。
+
+    安全守则：
+    - local_gfx_archs 为空时绝不删除任何包；
+    - 本机架构必须至少命中 1 个已安装的单芯片包，防止未知/未入包核显导致全删；
+    - 始终保留本机全部可见 GPU 的单芯片包及其依赖的家族共享包（gfx110x/115x/12-0）。
+    """
+    normalized_local = []
+    for raw in local_gfx_archs or ():
+        arch = normalize_rocm_gfx_arch(raw)
+        if arch and arch not in normalized_local:
+            normalized_local.append(arch)
+    if not normalized_local:
+        return []
+
+    keep_tags = set(normalized_local)
+    for arch in normalized_local:
+        keep_tags.update(ROCM_GFX_FAMILY_PACKAGES.get(arch, ()))
+
+    matched_local_chip = False
+    candidates = []
+    for pkg in installed_packages or ():
+        norm = (pkg or "").strip().lower().replace("_", "-")
+        matched_prefix = None
+        for prefix in ROCM_DEVICE_PACKAGE_PREFIXES:
+            if norm.startswith(prefix):
+                matched_prefix = prefix
+                break
+        if matched_prefix is None:
+            continue
+        tag = norm[len(matched_prefix):]
+        if tag in normalized_local:
+            matched_local_chip = True
+        if tag not in keep_tags:
+            candidates.append(norm)
+
+    if not matched_local_chip:
+        return []
+    return sorted(set(candidates))
+
+
+def prune_unused_rocm_device_packages(*, interactive=True, quiet_if_none=False):
+    """按本机全部可见 AMD GPU 安全卸载冗余的 ROCm 10.2 架构包以释放磁盘空间。"""
+    if sys.platform != "win32":
+        if not quiet_if_none:
+            print(L(
+                "[信息] 仅 Windows 多架构便携包需要清理非本机 AMD 架构包。",
+                "[INFO] Pruning unused AMD architecture packages is only needed on Windows portable builds.",
+            ))
+        return True
+
+    installed_device_pkgs = list_installed_rocm_device_packages()
+    if not has_multiple_rocm_device_packages(installed_device_pkgs):
+        if not quiet_if_none:
+            print(L(
+                "[信息] 当前环境未检测到多余的 AMD ROCm 架构包，无需清理。",
+                "[INFO] No redundant AMD ROCm architecture packages were found.",
+            ))
+        return True
+
+    local_archs = detect_local_rocm_gfx_archs()
+    if not local_archs:
+        if not quiet_if_none:
+            print(L(
+                "[跳过] 未通过 ROCm 检测到可用的本机 AMD GPU，为防止误删已跳过清理。",
+                "[SKIP] No active local AMD ROCm GPU detected; skipping cleanup to avoid breaking the runtime.",
+            ))
+        return True
+
+    redundant = find_redundant_rocm_device_packages(installed_device_pkgs, local_archs)
+    if not redundant:
+        if not quiet_if_none:
+            print(L(
+                "[信息] 当前没有可安全清理的冗余 AMD ROCm 架构包。",
+                "[INFO] No redundant AMD ROCm architecture packages can be safely removed.",
+            ))
+        return True
+
+    kept_families = sorted({
+        fam for arch in local_archs for fam in ROCM_GFX_FAMILY_PACKAGES.get(arch, ())
+    })
+    kept_summary = ", ".join(local_archs + kept_families)
+    print()
+    print("=" * 50)
+    print(L("检测到冗余的 AMD ROCm 多架构包", "Redundant AMD ROCm Architecture Packages Found"))
+    print("=" * 50)
+    print(L(f"本机检测到的 AMD GPU 架构（将保留）: {kept_summary}",
+            f"Detected local AMD GPU arch(s) (will keep): {kept_summary}"))
+    print(L(f"可安全卸载的非本机架构包数量: {len(redundant)} 个（约可释放 3~5 GB 磁盘空间）",
+            f"Unused architecture packages to remove: {len(redundant)} (~3-5 GB disk space)"))
+    print(L("提示: 如果该便携包需要在多台不同型号 AMD 显卡的电脑间移动使用，请选择 n 保留全部架构。",
+            "Note: Choose 'n' if you move this portable folder across PCs with different AMD GPUs."))
+    print()
+
+    if not interactive:
+        return True
+
+    confirm = input(L(
+        "是否清理这些非本机 AMD 架构包? (y/n, 默认n): ",
+        "Remove these unused AMD architecture packages? (y/n, default n): ",
+    )).strip().lower()
+    if confirm not in ("y", "yes"):
+        print(L("已保留全部 AMD 架构包。", "Kept all AMD architecture packages."))
+        return True
+
+    pkg_args = " ".join(redundant)
+    try:
+        run(
+            f'"{python}" -m pip uninstall {pkg_args} -y',
+            L("正在卸载非本机 AMD ROCm 架构包...", "Uninstalling unused AMD ROCm architecture packages..."),
+            L("卸载冗余 AMD 架构包失败", "Failed to uninstall unused AMD architecture packages"),
+            live=True,
+        )
+        print(L("[OK] 冗余 AMD ROCm 架构包已清理完成。",
+                "[OK] Unused AMD ROCm architecture packages removed."))
+        return True
+    except Exception as exc:
+        print(L(f"[警告] 清理冗余 AMD 架构包时出错: {exc}",
+                f"[WARNING] Failed to prune unused AMD architecture packages: {exc}"))
+        return False
 
 
 def build_windows_rocm_install_specs(amd_gfx_version=None):
@@ -3152,6 +3406,8 @@ def run_full_update(args, automatic=False):
         print()
         print(L("[信息] 代码和依赖都已是最新，已完成残留依赖清理",
                 "[INFO] Code and dependencies are current; stale dependencies were cleaned"))
+        if not automatic and normalize_variant(req_file) == 'rocm10.2':
+            prune_unused_rocm_device_packages(interactive=True, quiet_if_none=True)
         return True
 
 
@@ -3200,6 +3456,8 @@ def run_full_update(args, automatic=False):
         print("=" * 40)
         print(L("[完成] 更新完成", "[DONE] Update complete"))
         print("=" * 40)
+    if not automatic and normalize_variant(req_file) == 'rocm10.2':
+        prune_unused_rocm_device_packages(interactive=True, quiet_if_none=True)
     return True
 
 
@@ -3239,6 +3497,9 @@ def maintenance_menu(resume_action=None, automatic=False):
 
     while True:
         branch, detached = get_current_branch()
+        show_rocm_prune = (
+            sys.platform == "win32" and has_multiple_rocm_device_packages()
+        )
         print()
         note = L(" (tag/游离状态)", " (tag/detached)") if detached else ""
         print(L(f"当前分支: {branch}{note}    镜像源: {get_mirror_display_name()}",
@@ -3254,9 +3515,13 @@ def maintenance_menu(resume_action=None, automatic=False):
         print(L("[6] 重新检查版本", "[6] Re-check version"))
         print(L("[7] 切换语言 (中文/English)", "[7] Language (中文/English)"))
         print(L("[8] 退出", "[8] Exit"))
+        if show_rocm_prune:
+            print(L("[9] 清理非本机 AMD ROCm 架构包 (释放便携包磁盘空间)",
+                    "[9] Prune unused AMD ROCm architecture packages (free disk space)"))
         print()
 
-        choice = input(L("请选择 (1-8): ", "Select (1-8): ")).strip()
+        max_choice = 9 if show_rocm_prune else 8
+        choice = input(L(f"请选择 (1-{max_choice}): ", f"Select (1-{max_choice}): ")).strip()
 
         if choice == '1':
             run_install(args)
@@ -3289,6 +3554,10 @@ def maintenance_menu(resume_action=None, automatic=False):
             print(L("退出", "Exit"))
             break
 
+        elif show_rocm_prune and choice == '9':
+            prune_unused_rocm_device_packages(interactive=True, quiet_if_none=False)
+            input(L("\n按回车键继续...", "\nPress Enter to continue..."))
+
         else:
             print(L("无效选项", "Invalid option"))
 
@@ -3308,12 +3577,22 @@ def main():
         default=None,
         help=argparse.SUPPRESS,
     )
+    parser.add_argument(
+        "--prune-rocm-archs",
+        action="store_true",
+        help="按本机可见 AMD GPU 清理多余的 ROCm 10.2 架构包",
+    )
     resume_group = parser.add_mutually_exclusive_group()
     resume_group.add_argument('--resume-install', action='store_true', help=argparse.SUPPRESS)
     resume_group.add_argument('--resume-update', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     AUTO_UPDATE_MODE = bool(args.auto_update)
     UPDATE_BRANCH_OVERRIDE = args.branch
+
+    if args.prune_rocm_archs:
+        init_language()
+        os.chdir(PATH_ROOT)
+        return 0 if prune_unused_rocm_device_packages(interactive=True, quiet_if_none=False) else 1
 
     resume_action = None
     if args.resume_install:

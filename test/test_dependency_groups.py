@@ -353,3 +353,121 @@ def test_detect_amd_gfx_version_and_windows_rocm_specs():
     assert "device-gfx1103" in fallback_specs[0]
     assert "device-gfx1201" in fallback_specs[0]
     assert "device-gfx1151" in fallback_specs[1]
+
+
+def test_find_redundant_rocm_device_packages_keeps_single_and_dual_amd_gpus_with_families():
+    launch = load_launch("launch_rocm_prune_logic_test")
+    installed = [
+        "torch",
+        "rocm",
+        "amd-torch-device-gfx1100",
+        "amd-torch-device-gfx1102",
+        "amd-torch-device-gfx1103",
+        "amd-torch-device-gfx110x",
+        "amd-torch-device-gfx1150",
+        "amd-torch-device-gfx115x",
+        "amd-torch-device-gfx1201",
+        "amd-torch-device-gfx12-0",
+        "amd-torchvision-device-gfx1102",
+        "amd-torchvision-device-gfx1103",
+        "amd-torchvision-device-gfx1201",
+        "rocm-sdk-device-gfx1100",
+        "rocm-sdk-device-gfx1102",
+        "rocm-sdk-device-gfx1103",
+        "rocm-sdk-device-gfx1150",
+        "rocm-sdk-device-gfx1201",
+    ]
+    assert launch.has_multiple_rocm_device_packages(installed)
+
+    # Single AMD GPU (780M gfx1103 with xnack suffix): keep gfx1103 + gfx110x only
+    redundant_780m = launch.find_redundant_rocm_device_packages(installed, ["gfx1103:xnack-"])
+    assert "amd-torch-device-gfx1103" not in redundant_780m
+    assert "amd-torch-device-gfx110x" not in redundant_780m
+    assert "amd-torchvision-device-gfx1103" not in redundant_780m
+    assert "rocm-sdk-device-gfx1103" not in redundant_780m
+    assert "amd-torch-device-gfx1100" in redundant_780m
+    assert "amd-torch-device-gfx115x" in redundant_780m
+    assert "amd-torch-device-gfx12-0" in redundant_780m
+    assert "torch" not in redundant_780m
+
+    # Dual AMD GPU across families (890M gfx1150 + RX 9070 XT gfx1201): keep both + both families
+    redundant_dual = launch.find_redundant_rocm_device_packages(installed, ["gfx1150", "gfx1201"])
+    for must_keep in (
+        "amd-torch-device-gfx1150",
+        "amd-torch-device-gfx115x",
+        "rocm-sdk-device-gfx1150",
+        "amd-torch-device-gfx1201",
+        "amd-torch-device-gfx12-0",
+        "amd-torchvision-device-gfx1201",
+        "rocm-sdk-device-gfx1201",
+    ):
+        assert must_keep not in redundant_dual
+    assert "amd-torch-device-gfx110x" in redundant_dual
+    assert "amd-torch-device-gfx1103" in redundant_dual
+
+    # Safety guards: empty detection or only unbundled arch -> delete nothing
+    assert launch.find_redundant_rocm_device_packages(installed, []) == []
+    assert launch.find_redundant_rocm_device_packages(installed, ["gfx1036"]) == []
+
+    # Desktop Ryzen iGPU (gfx1036) + bundled dGPU (gfx1201) -> keep gfx1201 + gfx12-0 safely
+    redundant_hybrid = launch.find_redundant_rocm_device_packages(installed, ["gfx1036", "gfx1201"])
+    assert "amd-torch-device-gfx1201" not in redundant_hybrid
+    assert "amd-torch-device-gfx12-0" not in redundant_hybrid
+    assert "amd-torch-device-gfx1103" in redundant_hybrid
+
+
+def test_detect_local_rocm_gfx_archs_clears_visibility_filters(monkeypatch):
+    launch = load_launch("launch_rocm_detect_archs_test")
+    seen_env = {}
+
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+
+    def fake_run(_cmd, **kwargs):
+        seen_env.update(kwargs.get("env") or {})
+        return type("Result", (), {"returncode": 0, "stdout": "gfx1103:xnack-\ngfx1102\ngfx1103\n"})()
+
+    monkeypatch.setattr(launch.subprocess, "run", fake_run)
+
+    assert launch.detect_local_rocm_gfx_archs() == ["gfx1102", "gfx1103"]
+    assert "HIP_VISIBLE_DEVICES" not in seen_env
+    assert "ROCR_VISIBLE_DEVICES" not in seen_env
+    assert "CUDA_VISIBLE_DEVICES" not in seen_env
+
+
+def test_prune_unused_rocm_device_packages_respects_user_confirmation(monkeypatch):
+    launch = load_launch("launch_rocm_prune_confirm_test")
+    monkeypatch.setattr(launch.sys, "platform", "win32")
+    monkeypatch.setattr(
+        launch,
+        "list_installed_rocm_device_packages",
+        lambda: [
+            "amd-torch-device-gfx1103",
+            "amd-torch-device-gfx110x",
+            "amd-torch-device-gfx1201",
+            "amd-torch-device-gfx12-0",
+        ],
+    )
+    monkeypatch.setattr(launch, "detect_local_rocm_gfx_archs", lambda: ["gfx1103"])
+
+    uninstall_cmds = []
+    monkeypatch.setattr(launch, "run", lambda cmd, *_a, **_kw: uninstall_cmds.append(cmd) or "")
+
+    # Default 'n' (blank input) must NOT uninstall
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "")
+    assert launch.prune_unused_rocm_device_packages(interactive=True)
+    assert uninstall_cmds == []
+
+    # Non-interactive must NOT uninstall
+    assert launch.prune_unused_rocm_device_packages(interactive=False)
+    assert uninstall_cmds == []
+
+    # Confirmed 'y' uninstalls only unused packages
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+    assert launch.prune_unused_rocm_device_packages(interactive=True)
+    assert len(uninstall_cmds) == 1
+    assert "amd-torch-device-gfx1201" in uninstall_cmds[0]
+    assert "amd-torch-device-gfx12-0" in uninstall_cmds[0]
+    assert "amd-torch-device-gfx1103" not in uninstall_cmds[0]
+    assert "amd-torch-device-gfx110x" not in uninstall_cmds[0]
