@@ -137,44 +137,49 @@ def test_main_window_on_task_completed_shows_toast_instead_of_dialog_for_editor_
 
 def test_editor_toolbar_resume_translation_state_and_retranslate():
     toolbar = EditorToolbar()
-    current_clicks = []
-    all_clicks = []
-    toolbar.resume_current_page_requested.connect(lambda: current_clicks.append(True))
-    toolbar.resume_all_detected_requested.connect(lambda: all_clicks.append(True))
+    try:
+        current_clicks = []
+        all_clicks = []
+        toolbar.resume_current_page_requested.connect(lambda: current_clicks.append(True))
+        toolbar.resume_all_detected_requested.connect(lambda: all_clicks.append(True))
 
-    toolbar.update_resume_translate_state(
-        has_current_image=False, detected_count=0, is_translating=False
-    )
-    assert toolbar.resume_translate_button.isEnabled() is False
-    assert toolbar.resume_current_action.isEnabled() is False
-    assert toolbar.resume_all_detected_action.isEnabled() is False
+        toolbar.update_resume_translate_state(
+            has_current_image=False, detected_count=0, is_translating=False
+        )
+        assert toolbar.resume_translate_button.isEnabled() is False
+        assert toolbar.resume_current_action.isEnabled() is False
+        assert toolbar.resume_all_detected_action.isEnabled() is False
 
-    toolbar.update_resume_translate_state(
-        has_current_image=True, detected_count=3, is_translating=False
-    )
-    assert toolbar.resume_translate_button.isEnabled() is True
-    assert toolbar.resume_current_action.isEnabled() is True
-    assert toolbar.resume_all_detected_action.isEnabled() is True
-    assert "3" in toolbar.resume_all_detected_action.text()
+        toolbar.update_resume_translate_state(
+            has_current_image=True, detected_count=3, is_translating=False
+        )
+        assert toolbar.resume_translate_button.isEnabled() is True
+        assert toolbar.resume_current_action.isEnabled() is True
+        assert toolbar.resume_all_detected_action.isEnabled() is True
+        assert "3" in toolbar.resume_all_detected_action.text()
 
-    toolbar.resume_current_action.trigger()
-    toolbar.resume_all_detected_action.trigger()
-    assert current_clicks == [True]
-    assert all_clicks == [True]
+        toolbar.resume_current_action.trigger()
+        toolbar.resume_all_detected_action.trigger()
+        assert current_clicks == [True]
+        assert all_clicks == [True]
 
-    # Language refresh rebuilds menus and preserves current resume state.
-    toolbar.refresh_ui_texts()
-    assert toolbar.resume_translate_button.isEnabled() is True
-    assert toolbar.resume_current_action.isEnabled() is True
-    assert toolbar.resume_all_detected_action.isEnabled() is True
-    assert "3" in toolbar.resume_all_detected_action.text()
+        # Language refresh rebuilds menus and preserves current resume state.
+        toolbar.refresh_ui_texts()
+        assert toolbar.resume_translate_button.isEnabled() is True
+        assert toolbar.resume_current_action.isEnabled() is True
+        assert toolbar.resume_all_detected_action.isEnabled() is True
+        assert "3" in toolbar.resume_all_detected_action.text()
 
-    toolbar.update_resume_translate_state(
-        has_current_image=True, detected_count=3, is_translating=True
-    )
-    assert toolbar.resume_translate_button.isEnabled() is False
-    assert toolbar.resume_current_action.isEnabled() is False
-    assert toolbar.resume_all_detected_action.isEnabled() is False
+        toolbar.update_resume_translate_state(
+            has_current_image=True, detected_count=3, is_translating=True
+        )
+        assert toolbar.resume_translate_button.isEnabled() is False
+        assert toolbar.resume_current_action.isEnabled() is False
+        assert toolbar.resume_all_detected_action.isEnabled() is False
+    finally:
+        toolbar.close()
+        toolbar.deleteLater()
+        _QT_APP.processEvents()
 
 
 def test_editor_view_resume_actions_auto_save_and_collect_detected_pages(tmp_path):
