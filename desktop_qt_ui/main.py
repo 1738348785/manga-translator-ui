@@ -18,6 +18,12 @@ warnings.filterwarnings('ignore', module='xformers')
 # expandable_segments 可以减少显存碎片，避免 OOM 错误
 os.environ.setdefault('PYTORCH_ALLOC_CONF', 'expandable_segments:True')
 
+# AMD ROCm: 启用 AOTriton 实验性 SDPA（Flash/MemEfficient Attention），避免 RF-DETR 等模型
+# 回退到 O(N^2) Math SDPA 导致高分辨率页面显存暴涨 OOM；同时将 MIOpen 日志等级设为 Error(3)
+# 以抑制缺少预调优库时的无害 Warning 刷屏。仅对 ROCm 后端生效。
+os.environ.setdefault('TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL', '1')
+os.environ.setdefault('MIOPEN_LOG_LEVEL', '3')
+
 # 允许桌面端加载解码后超过 Qt 默认 256 MiB 限制的长图。
 os.environ.setdefault('QT_IMAGEIO_MAXALLOC', '1024')
 
