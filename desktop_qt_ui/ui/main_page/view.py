@@ -302,6 +302,10 @@ class MainView(QObject):
     @pyqtSlot(dict)
     def set_parameters(self, config: dict):
         main_view_dynamic.set_parameters(self, config)
+        if hasattr(self, "workflow_mode_combo"):
+            self._sync_workflow_mode_from_config()
+        if hasattr(self, "start_button"):
+            self.update_start_button_text()
 
     def _show_setting_description(self, key: str, name: str, description: str):
         """更新右侧描述面板"""

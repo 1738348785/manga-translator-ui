@@ -1496,6 +1496,7 @@ class MainAppLogic(QObject):
     @pyqtSlot()
     def import_config(self):
         """导入配置（保留现有的敏感信息）"""
+        import copy
         import json
 
         from PyQt6.QtWidgets import QFileDialog, QMessageBox
@@ -1521,7 +1522,7 @@ class MainAppLogic(QObject):
             current_dict = current_config.model_dump()
             
             # 保留当前的 app 配置（路径等临时信息）
-            preserved_app = current_dict.get('app', {})
+            preserved_app = copy.deepcopy(current_dict.get('app', {}))
             
             # 深度合并配置
             def deep_update(target, source):
@@ -1542,7 +1543,8 @@ class MainAppLogic(QObject):
             new_config = AppSettings.model_validate(current_dict)
             self.config_service.set_config(new_config)
             self.config_service.save_config_file()
-            
+            self.state_manager.set_current_config(new_config)
+
             # 通知UI更新 - 与首次加载/重新加载保持一致，直接发原始 dump,
             # 避免 None → '不使用' 这类有损转换让下游 UI 的 None 判定失效
             self.config_loaded.emit(new_config.model_dump())
