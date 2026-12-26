@@ -578,20 +578,18 @@ class EditorView(QWidget):
                 targets.append(norm)
         return targets
 
-    def _collect_editor_folder_map(self, file_paths: list[str]) -> dict[str, str | None]:
-        """复用编辑器源目录信息，保持输出子目录结构与主页一致。"""
+    def _collect_editor_folder_map(self, file_paths: list[str]) -> dict[str, str]:
+        """复用编辑器源目录信息，保持输出子目录结构与主页一致（未命中项留空以便回退主页目录映射）。"""
         import os
 
         source_folders = list((getattr(self.logic, "_source_folders", None) or {}).values())
-        folder_map: dict[str, str | None] = {}
+        folder_map: dict[str, str] = {}
         for path in file_paths:
             norm_path = os.path.abspath(os.path.normpath(path))
-            matched_folder = None
             for folder in source_folders:
                 if self.logic._path_is_within(norm_path, folder):
-                    matched_folder = folder
+                    folder_map[norm_path] = folder
                     break
-            folder_map[norm_path] = matched_folder
         return folder_map
 
     def _sync_resume_translate_toolbar_state(self, *_args):
@@ -602,6 +600,11 @@ class EditorView(QWidget):
         detected_count = len(self._collect_detected_page_paths())
         state_manager = getattr(self.app_logic, "state_manager", None)
         is_translating = bool(state_manager.is_translating()) if state_manager is not None else False
+        if not is_translating and getattr(self, "_was_resume_translating", False):
+            document_service = getattr(self.controller, "document_service", None)
+            if document_service is not None and hasattr(document_service, "clear_pending_reload"):
+                document_service.clear_pending_reload()
+        self._was_resume_translating = is_translating
         self.toolbar.update_resume_translate_state(
             has_current_image=bool(current_path),
             detected_count=detected_count,
@@ -642,13 +645,17 @@ class EditorView(QWidget):
         if not self._ensure_current_editor_saved_before_resume(force_save_if_missing_json=True):
             return
         target = os.path.abspath(os.path.normpath(source_path))
-        self.app_logic.start_workflow_task_for_files(
+        started = self.app_logic.start_workflow_task_for_files(
             [target],
             WorkflowMode.TRANSLATE_FROM_BOXES,
             origin="editor",
             folder_map=self._collect_editor_folder_map([target]),
             force_overwrite=True,
         )
+        if started:
+            document_service = getattr(self.controller, "document_service", None)
+            if document_service is not None and hasattr(document_service, "mark_pending_reload"):
+                document_service.mark_pending_reload([target])
 
     def _on_resume_all_detected_requested(self):
         """在编辑器内直接对列表里所有「已检测」页执行「基于已有框翻译」。"""
@@ -665,13 +672,17 @@ class EditorView(QWidget):
                     3000,
                 )
             return
-        self.app_logic.start_workflow_task_for_files(
+        started = self.app_logic.start_workflow_task_for_files(
             targets,
             WorkflowMode.TRANSLATE_FROM_BOXES,
             origin="editor",
             folder_map=self._collect_editor_folder_map(targets),
             force_overwrite=True,
         )
+        if started:
+            document_service = getattr(self.controller, "document_service", None)
+            if document_service is not None and hasattr(document_service, "mark_pending_reload"):
+                document_service.mark_pending_reload(targets)
 
     def _on_replace_all_clicked(self):
         """在所有译文中执行查找和替换"""
