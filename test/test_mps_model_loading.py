@@ -32,7 +32,7 @@ def test_metal_dependency_group_pins_torch_2_15_without_affecting_other_backends
         assert "torch==2.13.0" in groups[backend]
         assert "torchvision==0.28.0" in groups[backend]
 
-    assert any(dep.startswith("torch==2.13.0;") for dep in groups["rocm7.2.1"])
+    assert any(dep.startswith("torch==2.16.0;") for dep in groups["rocm10.2"])
 
 
 def test_ensure_serial_mps_loading_sets_env_only_for_mps(monkeypatch):

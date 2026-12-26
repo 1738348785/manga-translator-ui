@@ -260,15 +260,24 @@ def test_cleanup_stale_torchaudio_uninstalls_and_verifies_removal(monkeypatch):
     assert "-m pip uninstall torchaudio -y" in uninstall_commands[0]
 
 
-def test_cleanup_stale_torchaudio_preserves_rocm_package(monkeypatch):
+def test_cleanup_stale_torchaudio_also_cleans_rocm_package(monkeypatch):
     launch = load_launch("launch_rocm_torchaudio_cleanup_test")
+    return_codes = iter((0, 1))
+    uninstall_commands = []
 
-    def unexpected_subprocess(*_args, **_kwargs):
-        raise AssertionError("ROCm torchaudio must not be inspected or removed")
+    def fake_subprocess_run(*_args, **_kwargs):
+        return type("Result", (), {"returncode": next(return_codes)})()
 
-    monkeypatch.setattr(launch.subprocess, "run", unexpected_subprocess)
+    monkeypatch.setattr(launch.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(
+        launch,
+        "run",
+        lambda command, *_args, **_kwargs: uninstall_commands.append(command) or "",
+    )
 
-    assert launch.cleanup_stale_torchaudio("rocm7.2.1")
+    assert launch.cleanup_stale_torchaudio("rocm10.2")
+    assert len(uninstall_commands) == 1
+    assert "-m pip uninstall torchaudio -y" in uninstall_commands[0]
 
 
 def test_full_update_cleans_stale_dependencies_when_everything_is_current(monkeypatch):
@@ -291,7 +300,7 @@ def test_full_update_cleans_stale_dependencies_when_everything_is_current(monkey
     assert cleanup_calls == ["cpu"]
 
 
-def test_legacy_rocm_runtime_preserves_rocm_group(monkeypatch):
+def test_legacy_rocm_runtime_maps_to_rocm102_group(monkeypatch):
     launch = load_launch("launch_installed_rocm_variant_test")
     monkeypatch.setattr(
         launch,
@@ -300,7 +309,47 @@ def test_legacy_rocm_runtime_preserves_rocm_group(monkeypatch):
     )
 
     assert launch.get_requirements_file_from_env() == (
-        "rocm7.2.1",
+        "rocm10.2",
         "ROCm",
         "ROCm 7.2.53211-158bd99533",
     )
+
+
+def test_rocm_legacy_variant_aliases_normalize_to_rocm102():
+    launch = load_launch("launch_rocm_alias_test")
+
+    assert launch.normalize_variant("rocm10.2") == "rocm10.2"
+    assert launch.normalize_variant("rocm7.2.1") == "rocm10.2"
+    assert launch.normalize_variant("rocm") == "rocm10.2"
+    assert launch.normalize_variant("amd") == "rocm10.2"
+
+
+def test_detect_amd_gfx_version_and_windows_rocm_specs():
+    launch = load_launch("launch_rocm_gfx_mapping_test")
+
+    cases = [
+        ("AMD Radeon 780M Graphics", "gfx1103", True),
+        ("AMD Radeon 890M Graphics", "gfx1150", True),
+        ("AMD Radeon 8060S Graphics", "gfx1151", True),
+        ("AMD Radeon RX 7900 XTX", "gfx1100", True),
+        ("AMD Radeon RX 7800 XT", "gfx1101", True),
+        ("AMD Radeon RX 7700S", "gfx1102", True),
+        ("AMD Radeon RX 9070 XT", "gfx1201", True),
+        ("AMD Radeon RX 9060 XT", "gfx1200", True),
+        ("AMD Radeon RX 6800 XT", "gfx1030", False),
+    ]
+    for gpu_name, expected_gfx, expected_support in cases:
+        gfx, _, has_torch = launch.detect_amd_gfx_version(gpu_name)
+        assert gfx == expected_gfx, gpu_name
+        assert has_torch is expected_support, gpu_name
+
+    single_specs = launch.build_windows_rocm_install_specs("gfx1103")
+    assert single_specs == [
+        f"torch[device-gfx1103]=={launch.WINDOWS_ROCM_TORCH_VERSION}",
+        f"torchvision[device-gfx1103]=={launch.WINDOWS_ROCM_TORCHVISION_VERSION}",
+    ]
+
+    fallback_specs = launch.build_windows_rocm_install_specs(None)
+    assert "device-gfx1103" in fallback_specs[0]
+    assert "device-gfx1201" in fallback_specs[0]
+    assert "device-gfx1151" in fallback_specs[1]

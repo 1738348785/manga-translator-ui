@@ -44,7 +44,7 @@ def get_dependency_group():
     if torch_type == "GPU":
         return "cuda12.6" if (variant or "").startswith("cu12") else "cuda13.0"
     elif torch_type == "AMD":
-        return "rocm7.2.1"
+        return "rocm10.2"
     elif torch_type == "Metal":
         return "metal"
     elif torch_type == "CPU":
