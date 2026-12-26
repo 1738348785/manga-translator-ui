@@ -1551,5 +1551,12 @@
   "Tip: Only detect text boxes and save them to JSON without OCR, translation, inpainting or rendering. Review/edit boxes in Editor, then run 'Translate from Existing Boxes'.": "Consejo: Solo detecta los cuadros de texto y los guarda en JSON sin OCR, traducción, inpainting ni renderizado. Revisa/edita los cuadros en el editor y luego usa 'Traducir desde cuadros existentes'.",
   "Tip: Reads saved text boxes from existing JSON (skipping detection) and runs OCR, translation, inpainting and rendering.": "Consejo: Lee los cuadros de texto guardados en el JSON existente (omitiendo la detección) y ejecuta OCR, traducción, inpainting y renderizado.",
   "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?": "Detección completada, {count} archivos guardados.\n\n¿Abrir los resultados en el editor para revisar los cuadros?",
-  "Detected": "Detectado"
+  "Detected": "Detectado",
+  "Resume Translation": "Continuar traducción",
+  "Translating...": "Traduciendo...",
+  "Translate Current Page from Boxes": "Traducir página actual desde los cuadros",
+  "Translate All Detected Pages ({count})": "Traducir todas las páginas detectadas ({count})",
+  "No text boxes on current page. Please run detection or add text boxes first.": "No hay cuadros de texto en la página actual. Ejecuta la detección o añade cuadros primero.",
+  "No detected pages waiting for translation in the current list.": "No hay páginas detectadas pendientes de traducción en la lista actual.",
+  "Editor translation completed ({count} file(s) updated).": "Traducción completada ({count} archivo(s) actualizado(s))."
 }

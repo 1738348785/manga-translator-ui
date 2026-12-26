@@ -1551,5 +1551,12 @@
   "Tip: Only detect text boxes and save them to JSON without OCR, translation, inpainting or rendering. Review/edit boxes in Editor, then run 'Translate from Existing Boxes'.": "Tip: Only detect text boxes and save them to JSON without OCR, translation, inpainting or rendering. Review/edit boxes in Editor, then run 'Translate from Existing Boxes'.",
   "Tip: Reads saved text boxes from existing JSON (skipping detection) and runs OCR, translation, inpainting and rendering.": "Tip: Reads saved text boxes from existing JSON (skipping detection) and runs OCR, translation, inpainting and rendering.",
   "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?": "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?",
-  "Detected": "Detected"
+  "Detected": "Detected",
+  "Resume Translation": "Resume Translation",
+  "Translating...": "Translating...",
+  "Translate Current Page from Boxes": "Translate Current Page from Boxes",
+  "Translate All Detected Pages ({count})": "Translate All Detected Pages ({count})",
+  "No text boxes on current page. Please run detection or add text boxes first.": "No text boxes on current page. Please run detection or add text boxes first.",
+  "No detected pages waiting for translation in the current list.": "No detected pages waiting for translation in the current list.",
+  "Editor translation completed ({count} file(s) updated).": "Translation completed ({count} file(s) updated)."
 }

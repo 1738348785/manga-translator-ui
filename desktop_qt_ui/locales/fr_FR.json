@@ -1551,5 +1551,12 @@
   "Tip: Only detect text boxes and save them to JSON without OCR, translation, inpainting or rendering. Review/edit boxes in Editor, then run 'Translate from Existing Boxes'.": "Astuce : détecte uniquement les cadres de texte et les enregistre en JSON sans OCR, traduction, inpainting ni rendu. Corrigez les cadres dans l'éditeur puis lancez « Traduire depuis les cadres existants ».",
   "Tip: Reads saved text boxes from existing JSON (skipping detection) and runs OCR, translation, inpainting and rendering.": "Astuce : lit les cadres de texte enregistrés dans le JSON existant (en ignorant la détection) puis exécute l'OCR, la traduction, l'inpainting et le rendu.",
   "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?": "Détection terminée, {count} fichiers enregistrés.\n\nOuvrir les résultats dans l'éditeur pour vérifier les cadres ?",
-  "Detected": "Détecté"
+  "Detected": "Détecté",
+  "Resume Translation": "Poursuivre la traduction",
+  "Translating...": "Traduction en cours...",
+  "Translate Current Page from Boxes": "Traduire la page actuelle depuis les cadres",
+  "Translate All Detected Pages ({count})": "Traduire toutes les pages détectées ({count})",
+  "No text boxes on current page. Please run detection or add text boxes first.": "Aucun cadre de texte sur la page actuelle. Lancez la détection ou ajoutez des cadres d'abord.",
+  "No detected pages waiting for translation in the current list.": "Aucune page détectée en attente de traduction dans la liste actuelle.",
+  "Editor translation completed ({count} file(s) updated).": "Traduction terminée ({count} fichier(s) mis à jour)."
 }

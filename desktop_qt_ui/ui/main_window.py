@@ -761,7 +761,33 @@ class MainWindow(FluentWindow):
             # 翻译会新建/更新 JSON 元数据；先刷新完整快照，编辑器打开请求会自动等待。
             self._request_main_file_snapshot()
 
-            if not self._should_prompt_open_results_in_editor():
+            task_origin = getattr(self.app_logic, "_last_completed_task_origin", "main")
+            if task_origin == "editor":
+                toast_manager = (
+                    self.editor_controller.get_toast_manager()
+                    if getattr(self, "editor_controller", None) is not None
+                    else None
+                )
+                if toast_manager is not None:
+                    toast_manager.show_success(
+                        self._t(
+                            "Editor translation completed ({count} file(s) updated).",
+                            count=len(saved_files),
+                        ),
+                        3000,
+                    )
+                return
+
+            from manga_translator.workflow_stages import (
+                WorkflowMode,
+                resolve_workflow_mode,
+            )
+
+            completed_mode = getattr(self.app_logic, "_last_completed_task_mode", None)
+            if completed_mode is None:
+                completed_mode = resolve_workflow_mode(self.config_service.get_config())
+
+            if not self._should_prompt_open_results_in_editor(completed_mode):
                 return
 
             # qfluentwidgets 的无边框对话框若以最小化主窗口为父窗口弹出，
@@ -771,9 +797,7 @@ class MainWindow(FluentWindow):
 
             from PyQt6.QtWidgets import QMessageBox
 
-            is_detect_only = bool(
-                getattr(getattr(self.config_service.get_config(), "cli", None), "detect_only", False)
-            )
+            is_detect_only = completed_mode is WorkflowMode.DETECT_ONLY
             prompt_text = (
                 self._t(
                     "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?",
@@ -807,10 +831,16 @@ class MainWindow(FluentWindow):
 
             traceback.print_exc()
 
-    def _should_prompt_open_results_in_editor(self) -> bool:
+    def _should_prompt_open_results_in_editor(self, workflow_mode=None) -> bool:
         """Only prompt for workflows that produce editor-meaningful results."""
         try:
-            from manga_translator.workflow_stages import resolve_workflow_plan
+            from manga_translator.workflow_stages import (
+                get_workflow_spec,
+                resolve_workflow_plan,
+            )
+
+            if workflow_mode is not None:
+                return get_workflow_spec(workflow_mode).prompt_open_in_editor
 
             config = self.config_service.get_config()
             if getattr(config, "cli", None) is None:
