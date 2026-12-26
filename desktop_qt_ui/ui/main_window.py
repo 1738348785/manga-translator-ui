@@ -810,29 +810,12 @@ class MainWindow(FluentWindow):
     def _should_prompt_open_results_in_editor(self) -> bool:
         """Only prompt for workflows that produce editor-meaningful results."""
         try:
+            from manga_translator.workflow_stages import resolve_workflow_plan
+
             config = self.config_service.get_config()
-            cli = getattr(config, "cli", None)
-            if cli is None:
+            if getattr(config, "cli", None) is None:
                 return True
-
-            if getattr(cli, "replace_translation", False):
-                return True
-
-            if getattr(cli, "load_text", False):
-                return True
-
-            if getattr(cli, "detect_only", False) or getattr(cli, "translate_from_boxes", False):
-                return True
-
-            incompatible_modes = (
-                getattr(cli, "translate_json_only", False),
-                getattr(cli, "template", False),
-                getattr(cli, "generate_and_export", False),
-                getattr(cli, "colorize_only", False),
-                getattr(cli, "upscale_only", False),
-                getattr(cli, "inpaint_only", False),
-            )
-            return not any(incompatible_modes)
+            return resolve_workflow_plan(config).prompt_open_in_editor
         except Exception as e:
             self.logger.warning(f"Failed to determine whether to show editor prompt; showing it by default: {e}")
             return True
