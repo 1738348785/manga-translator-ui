@@ -1551,5 +1551,12 @@
   "Tip: Only detect text boxes and save them to JSON without OCR, translation, inpainting or rendering. Review/edit boxes in Editor, then run 'Translate from Existing Boxes'.": "提示：仅检测文本框并保存到 JSON，不执行 OCR、翻译、修复和渲染；可在编辑器中增删改框后，再使用“基于已有框翻译”完成后续流程",
   "Tip: Reads saved text boxes from existing JSON (skipping detection) and runs OCR, translation, inpainting and rendering.": "提示：读取已有 JSON 中的文本框（跳过检测），依次执行 OCR、翻译、修复和渲染",
   "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?": "检测完成，成功保存 {count} 个文件的检测框。\n\n是否在编辑器中打开以修正文本框？",
-  "Detected": "已检测"
+  "Detected": "已检测",
+  "Resume Translation": "继续翻译",
+  "Translating...": "翻译中...",
+  "Translate Current Page from Boxes": "翻译当前页（基于已有框）",
+  "Translate All Detected Pages ({count})": "翻译全部已检测页（{count}）",
+  "No text boxes on current page. Please run detection or add text boxes first.": "当前页面没有文本框，请先运行检测或手动添加文本框。",
+  "No detected pages waiting for translation in the current list.": "当前列表中没有待翻译的已检测页面。",
+  "Editor translation completed ({count} file(s) updated).": "继续翻译完成（已更新 {count} 个文件）"
 }

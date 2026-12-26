@@ -1551,5 +1551,12 @@
   "Tip: Only detect text boxes and save them to JSON without OCR, translation, inpainting or rendering. Review/edit boxes in Editor, then run 'Translate from Existing Boxes'.": "팁: 텍스트 박스만 감지하여 JSON에 저장합니다(OCR, 번역, 인페인팅, 렌더링 생략). 편집기에서 박스를 수정한 뒤 '기존 박스로 번역'을 실행하세요",
   "Tip: Reads saved text boxes from existing JSON (skipping detection) and runs OCR, translation, inpainting and rendering.": "팁: 기존 JSON의 텍스트 박스를 불러와(감지 건너뜀) OCR, 번역, 인페인팅 및 렌더링을 순서대로 실행합니다",
   "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?": "감지가 완료되어 {count}개 파일이 저장되었습니다.\n\n편집기에서 열어 텍스트 박스를 확인·수정하시겠습니까?",
-  "Detected": "감지됨"
+  "Detected": "감지됨",
+  "Resume Translation": "번역 이어하기",
+  "Translating...": "번역 중...",
+  "Translate Current Page from Boxes": "현재 페이지 기존 박스로 번역",
+  "Translate All Detected Pages ({count})": "감지된 모든 페이지 번역 ({count})",
+  "No text boxes on current page. Please run detection or add text boxes first.": "현재 페이지에 텍스트 박스가 없습니다. 먼저 감지를 실행하거나 박스를 추가해 주세요.",
+  "No detected pages waiting for translation in the current list.": "현재 목록에 번역 대기 중인 감지된 페이지가 없습니다.",
+  "Editor translation completed ({count} file(s) updated).": "번역이 완료되었습니다 ({count}개 파일 업데이트됨)."
 }

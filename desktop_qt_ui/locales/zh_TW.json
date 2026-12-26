@@ -1551,5 +1551,12 @@
   "Tip: Only detect text boxes and save them to JSON without OCR, translation, inpainting or rendering. Review/edit boxes in Editor, then run 'Translate from Existing Boxes'.": "提示：僅偵測文字框並儲存至 JSON，不執行 OCR、翻譯、修復與渲染；可在編輯器中增刪修改框後，再使用「基於已有框翻譯」完成後續流程",
   "Tip: Reads saved text boxes from existing JSON (skipping detection) and runs OCR, translation, inpainting and rendering.": "提示：讀取已有 JSON 中的文字框（跳過偵測），依序執行 OCR、翻譯、修復與渲染",
   "Detection completed, {count} files saved.\n\nOpen results in editor to review boxes?": "偵測完成，成功儲存 {count} 個檔案的偵測框。\n\n是否在編輯器中開啟以修正文字框？",
-  "Detected": "已偵測"
+  "Detected": "已偵測",
+  "Resume Translation": "繼續翻譯",
+  "Translating...": "翻譯中...",
+  "Translate Current Page from Boxes": "翻譯目前頁（基於已有框）",
+  "Translate All Detected Pages ({count})": "翻譯全部已偵測頁（{count}）",
+  "No text boxes on current page. Please run detection or add text boxes first.": "目前頁面沒有文字框，請先執行偵測或手動新增文字框。",
+  "No detected pages waiting for translation in the current list.": "目前清單中沒有待翻譯的已偵測頁面。",
+  "Editor translation completed ({count} file(s) updated).": "繼續翻譯完成（已更新 {count} 個檔案）"
 }
