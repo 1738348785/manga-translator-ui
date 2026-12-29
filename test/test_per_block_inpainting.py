@@ -11,6 +11,7 @@ WORKSPACE_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(WORKSPACE_ROOT))
 
 from manga_translator import manga_translator as translator_module  # noqa: E402
+from manga_translator.config import Inpainter  # noqa: E402
 from manga_translator.inpainting import ballon_fill  # noqa: E402
 from manga_translator.utils import Context, build_bubble_mask_from_mangalens_result  # noqa: E402
 
@@ -26,6 +27,7 @@ def _translator_for_inpainting():
     translator._check_cancelled = lambda: None
     translator._get_cuda_memory_snapshot = lambda: None
     translator._log_cuda_memory_snapshot = lambda *args, **kwargs: None
+    translator._model_usage_timestamps = {}
     return translator
 
 
@@ -915,3 +917,73 @@ def test_run_inpainting_solid_fill_disabled_never_intercepts(monkeypatch):
     )
     assert called == [400]
     assert (res[20:40, 20:40] == 77).all()
+
+
+def test_prefill_rejects_subtle_step_edge_faint_corner_line_and_ultra_light_screentone():
+    # 1. 左右两色轻微阶跃边（255 | 235，峰峰值 20、std 10）-> 不得压扁成单色 245 或走平滑渐变抹糊
+    img_step = np.full((120, 120, 3), 255, dtype=np.uint8)
+    img_step[:, 60:] = 235
+    mask = np.zeros((120, 120), dtype=np.uint8)
+    mask[30:90, 30:90] = 255
+    img_step[mask > 0] = 0
+    _, rem_step, p_step, s_step = ballon_fill.prefill_flat_and_smooth_regions(img_step, mask)
+    assert (p_step, s_step) == (0, 0)
+    np.testing.assert_array_equal(rem_step, mask)
+
+    # 2. 外圈一角轻触淡灰线条（225 on 255，占比仅 ~2%）-> 邻域跳变拦住，不得向白洞渗灰斑
+    img_corner = np.full((120, 120, 3), 255, dtype=np.uint8)
+    img_corner[26:34, 26:30] = 225
+    img_corner[mask > 0] = 0
+    _, rem_corner, p_corner, s_corner = ballon_fill.prefill_flat_and_smooth_regions(img_corner, mask)
+    assert (p_corner, s_corner) == (0, 0)
+    np.testing.assert_array_equal(rem_corner, mask)
+
+    # 3. 极浅网点（240 on 255，11% 密度，峰峰值 15）-> std 与邻域跳变共同拦截
+    img_light_tone = np.full((120, 120, 3), 255, dtype=np.uint8)
+    img_light_tone[::3, ::3] = 240
+    img_light_tone[mask > 0] = 0
+    _, rem_tone, p_tone, s_tone = ballon_fill.prefill_flat_and_smooth_regions(img_light_tone, mask)
+    assert (p_tone, s_tone) == (0, 0)
+    np.testing.assert_array_equal(rem_tone, mask)
+
+
+def test_prefill_handles_mismatched_mask_shape_safely():
+    img = np.full((80, 100, 3), 240, dtype=np.uint8)
+    small_mask = np.zeros((40, 50), dtype=np.uint8)
+    small_mask[10:30, 15:35] = 255
+    img[20:60, 30:70] = (0, 0, 0)
+
+    filled, rem, p_cnt, s_cnt = ballon_fill.prefill_flat_and_smooth_regions(img, small_mask)
+
+    assert filled.shape == img.shape
+    assert rem.shape == img.shape[:2]
+    assert (p_cnt, s_cnt) == (1, 0)
+    assert not rem.any()
+    assert (filled == 240).all()
+
+
+def test_run_inpainting_solid_fill_skips_non_model_inpainters(monkeypatch):
+    image = np.full((60, 60, 3), 40, dtype=np.uint8)
+    mask = np.zeros((60, 60), dtype=np.uint8)
+    mask[20:40, 20:40] = 255
+    image[mask > 0] = (255, 255, 255)
+    ctx = Context(img_rgb=image, mask=mask, mask_raw=mask.copy(), text_regions=[])
+
+    dispatched = []
+
+    async def fake_dispatch(inpainter, crop, msk, *args, **kwargs):
+        dispatched.append((inpainter, int(np.count_nonzero(msk))))
+        return crop.copy()
+
+    monkeypatch.setattr(translator_module, "dispatch_inpainting", fake_dispatch)
+
+    for inp in (Inpainter.original, Inpainter.blur):
+        cfg = _per_block_config(solid_fill=True)
+        cfg.inpainter.inpainter = inp
+        cfg.inpainter.per_block_inpainting = True
+        asyncio.run(_translator_for_inpainting()._run_inpainting(cfg, ctx))
+
+    assert dispatched == [
+        (Inpainter.original, 400),
+        (Inpainter.blur, 400),
+    ]

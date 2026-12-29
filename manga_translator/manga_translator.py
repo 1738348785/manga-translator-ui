@@ -4526,10 +4526,17 @@ class MangaTranslator:
         # per_block_inpainting - 按优化蒙版连通块规划分镜内局部裁窗逐块修复
         img_for_inpaint = ctx.img_rgb
         mask_for_inpaint = ctx.mask
-        solid_fill = bool(getattr(config.inpainter, 'solid_fill_pure_bubbles', False))
+        skip_prefill_or_block = config.inpainter.inpainter in (
+            Inpainter.original,
+            Inpainter.blur,
+        )
+        solid_fill = (
+            bool(getattr(config.inpainter, 'solid_fill_pure_bubbles', False))
+            and not skip_prefill_or_block
+        )
         per_block = (
-            getattr(config.inpainter, 'per_block_inpainting', False)
-            and config.inpainter.inpainter != Inpainter.blur
+            bool(getattr(config.inpainter, 'per_block_inpainting', False))
+            and not skip_prefill_or_block
         )
         text_regions = getattr(ctx, 'text_regions', None) or []
         if solid_fill or per_block:

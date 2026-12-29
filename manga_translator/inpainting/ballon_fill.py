@@ -15,13 +15,42 @@ MODEL_BUBBLE_SHRINK_RATIO = 0.02
 RING_FILL_WIDTH_PX = 4
 RING_FILL_MIN_PIXELS = 16
 RING_PLAIN_MAX_DIFF = 16
+RING_PLAIN_STD_MAX = 3.5
 RING_SMOOTH_MEAN_MAX = 6.0
 RING_SMOOTH_P95_MAX = 16.0
 RING_SMOOTH_PIXEL_MAX = 32.0
+RING_SMOOTH_NEIGHBOR_MAX = 12
+RING_SMOOTH_NEIGHBOR_P95_MAX = 6.0
 RING_SMOOTH_MIN_COV_EIG = 4.0
 RING_SMOOTH_EXTRAP_MARGIN = 16.0
 RING_HARMONIC_MAX_SOLVE_SIDE = 80
 RING_HARMONIC_SOR_ITERS = 64
+
+
+def _ring_neighbor_diff_stats(
+    src_roi: np.ndarray,
+    ring_mask: np.ndarray,
+) -> Tuple[int, float]:
+    """计算外圈内 4 邻域相邻像素的最大跳变与 95 分位跳变，用于拦截线条、阶跃边与极浅网点。"""
+    diffs = []
+    if ring_mask.shape[1] > 1:
+        hp = ring_mask[:, :-1] & ring_mask[:, 1:]
+        if np.any(hp):
+            h_diff = np.abs(
+                src_roi[:, :-1].astype(np.int16) - src_roi[:, 1:].astype(np.int16)
+            ).max(axis=2)
+            diffs.append(h_diff[hp])
+    if ring_mask.shape[0] > 1:
+        vp = ring_mask[:-1, :] & ring_mask[1:, :]
+        if np.any(vp):
+            v_diff = np.abs(
+                src_roi[:-1, :].astype(np.int16) - src_roi[1:, :].astype(np.int16)
+            ).max(axis=2)
+            diffs.append(v_diff[vp])
+    if not diffs:
+        return 0, 0.0
+    all_diffs = diffs[0] if len(diffs) == 1 else np.concatenate(diffs)
+    return int(all_diffs.max()), float(np.percentile(all_diffs, 95))
 
 
 def _fit_ring_plane(
@@ -114,8 +143,8 @@ def _solve_harmonic_plane_fill(
     longest = max(h, w)
     if longest > RING_HARMONIC_MAX_SOLVE_SIDE:
         scale = RING_HARMONIC_MAX_SOLVE_SIDE / float(longest)
-        sw = max(8, int(round(w * scale)))
-        sh = max(8, int(round(h * scale)))
+        sw = min(w, max(8, int(round(w * scale))))
+        sh = min(h, max(8, int(round(h * scale))))
         ring_f = cv2.resize(ring_mask.astype(np.float32), (sw, sh), interpolation=cv2.INTER_AREA)
         res_sum = cv2.resize(residual_ring, (sw, sh), interpolation=cv2.INTER_AREA)
         if res_sum.ndim == 2:
@@ -184,9 +213,12 @@ def prefill_flat_and_smooth_regions(
     ring_px: int = RING_FILL_WIDTH_PX,
     min_ring_px: int = RING_FILL_MIN_PIXELS,
     plain_max_diff: int = RING_PLAIN_MAX_DIFF,
+    plain_std_max: float = RING_PLAIN_STD_MAX,
     smooth_mean_max: float = RING_SMOOTH_MEAN_MAX,
     smooth_p95_max: float = RING_SMOOTH_P95_MAX,
     smooth_pixel_max: float = RING_SMOOTH_PIXEL_MAX,
+    smooth_neighbor_max: int = RING_SMOOTH_NEIGHBOR_MAX,
+    smooth_neighbor_p95_max: float = RING_SMOOTH_NEIGHBOR_P95_MAX,
 ) -> Tuple[np.ndarray, np.ndarray, int, int]:
     """
     不依赖气泡框的前置免模型填充：按优化修复蒙版的连通块采样外圈未遮罩背景环，
@@ -198,20 +230,26 @@ def prefill_flat_and_smooth_regions(
         mask: 修复掩码（与 img 同高宽；不原地修改）
         ring_px: 外圈采样环宽度（像素）
         min_ring_px: 允许判定的最少外圈有效背景像素数
-        plain_max_diff: 纯色环判定允许的单通道最大偏差
+        plain_max_diff: 纯色环判定允许的单通道峰峰值（max - min）上限
+        plain_std_max: 纯色环判定允许的单通道标准差上限（拦截极浅网点与阶跃边）
         smooth_mean_max: 平滑渐变平面拟合允许的最差通道平均残差上限
         smooth_p95_max: 平滑渐变平面拟合允许的 95 分位残差上限（防止浅网点误判）
         smooth_pixel_max: 平滑渐变平面拟合允许的单像素最大残差上限
+        smooth_neighbor_max: 平滑渐变外圈相邻像素最大跳变上限（拦截局部线条与阶跃边）
+        smooth_neighbor_p95_max: 平滑渐变外圈相邻像素 95 分位跳变上限（拦截极浅周期网点）
 
     Returns:
         (filled_img, remaining_mask, plain_count, smooth_count)
     """
     filled_img = img.copy()
-    remaining_mask = mask.copy()
     if img.size == 0 or mask.size == 0 or not np.any(mask):
-        return filled_img, remaining_mask, 0, 0
+        return filled_img, mask.copy(), 0, 0
 
     im_h, im_w = img.shape[:2]
+    if mask.shape[:2] != (im_h, im_w):
+        remaining_mask = cv2.resize(mask, (im_w, im_h), interpolation=cv2.INTER_NEAREST)
+    else:
+        remaining_mask = mask.copy()
     if img.ndim == 2:
         src_work = img[:, :, None]
         dst_work = filled_img[:, :, None]
@@ -223,7 +261,7 @@ def prefill_flat_and_smooth_regions(
         dst_work = filled_img
 
     ring_w = max(1, int(ring_px))
-    covered = (mask > 0).astype(np.uint8)
+    covered = (remaining_mask > 0).astype(np.uint8)
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(covered, connectivity=8)
     if num_labels <= 1:
         return filled_img, remaining_mask, 0, 0
@@ -251,12 +289,20 @@ def prefill_flat_and_smooth_regions(
 
         src_roi = src_work[oy1:oy2, ox1:ox2]
         ring_colors = src_roi[ring_mask]
-        med_u8 = np.clip(np.round(np.median(ring_colors, axis=0)), 0, 255).astype(np.uint8)
-        plain_max = int(np.abs(ring_colors.astype(np.int16) - med_u8.astype(np.int16)).max())
-        if plain_max <= plain_max_diff:
-            dst_work[oy1:oy2, ox1:ox2][comp_local] = med_u8
-            remaining_mask[oy1:oy2, ox1:ox2][comp_local] = 0
-            plain_count += 1
+        ring_min_u8 = ring_colors.min(axis=0)
+        ring_max_u8 = ring_colors.max(axis=0)
+        plain_ptp = int((ring_max_u8.astype(np.int16) - ring_min_u8.astype(np.int16)).max())
+        if plain_ptp <= plain_max_diff:
+            plain_std = float(ring_colors.astype(np.float32).std(axis=0).max())
+            if plain_std <= plain_std_max:
+                med_u8 = np.clip(np.round(np.median(ring_colors, axis=0)), 0, 255).astype(np.uint8)
+                dst_work[oy1:oy2, ox1:ox2][comp_local] = med_u8
+                remaining_mask[oy1:oy2, ox1:ox2][comp_local] = 0
+                plain_count += 1
+                continue
+
+        nb_max, nb_p95 = _ring_neighbor_diff_stats(src_roi, ring_mask)
+        if nb_max > smooth_neighbor_max or nb_p95 > smooth_neighbor_p95_max:
             continue
 
         fit = _fit_ring_plane(xs_loc, ys_loc, ring_colors)
@@ -268,8 +314,8 @@ def prefill_flat_and_smooth_regions(
             and p95_err <= smooth_p95_max
             and max_err <= smooth_pixel_max
         ):
-            ring_min = ring_colors.min(axis=0).astype(np.float32)
-            ring_max = ring_colors.max(axis=0).astype(np.float32)
+            ring_min = ring_min_u8.astype(np.float32)
+            ring_max = ring_max_u8.astype(np.float32)
             filled_comp = _solve_harmonic_plane_fill(
                 src_roi, comp_local, ring_mask, plane_params, ring_min, ring_max
             )

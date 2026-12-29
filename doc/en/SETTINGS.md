@@ -390,12 +390,14 @@ Older versions grouped the interface into broad settings tabs. In the current de
   - Use case: ONNX has problems or higher precision is needed
   - This option does not matter in GPU mode because GPU already uses PyTorch
 
-- **`Solid Fill Pure Bubbles` (`solid_fill_pure_bubbles`)**: use the bubble model to identify solid-color bubbles and skip inpainting for them.
+- **`Solid Fill Pure Bubbles` (`solid_fill_pure_bubbles`)**: pre-fill uniform or smooth-gradient mask components without running the inpainting model, falling back to model-bubble solid filling for remaining border-touching bubbles.
   - Current UI location: `Settings` -> `Inpainting` -> `Solid Fill Pure Bubbles`
-  - Reuses the model bubble overlap threshold to decide whether text is inside a bubble, then reuses the layout component matcher to select the complete corresponding bubble component
-  - Shrinks each model bubble mask inward by 2% of its shorter side (at least 1px) so model overshoot does not cross the real bubble border
-  - Subtracts the roughly 2px-dilated `mask_raw` and checks only the remaining background pixels for near-solid color
-  - A matching solid bubble is filled with its median background color and removed from the repair mask; model misses and non-solid backgrounds are left for inpainting
+  - First samples an unmasked 4px outer ring around each refined-mask component (excluding neighboring masked text):
+    - Uniform rings (including black/gray/white narration boxes and bubbles missed by the bubble model) are filled directly with the ring median color
+    - Smooth gradients (without lines, hard step edges, or screentones) are smoothly filled via least-squares plane fitting plus coarse-grid harmonic residual interpolation ($\Delta R = 0$), using only the verified ring as boundary
+  - If pre-fill clears the entire mask, both bubble detection and the inpainting model are skipped
+  - Remaining border-touching components fall back to model-bubble solid filling: reuses the model bubble overlap threshold, shrinks each model bubble mask inward by 2% of its shorter side (at least 1px), subtracts the ~2px-dilated `mask_raw`, and fills only the intersection of the refined repair mask and bubble mask
+  - Regions with lines, screentones, or complex artwork still go to the inpainting model; `original` and `blur` inpainters are never intercepted
   - The old Canny closed-contour detector is no longer used as a fallback
   - Disabled by default
 
