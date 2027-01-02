@@ -1,3 +1,4 @@
+from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QKeySequence
 from PyQt6.QtWidgets import (
     QApplication,
@@ -5,6 +6,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLineEdit,
     QPlainTextEdit,
+    QSizePolicy,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -13,15 +15,21 @@ from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     CardWidget,
-    ComboBox,
+    CheckBox,
     LineEdit,
     PrimaryPushButton,
     PushButton,
+    SegmentedWidget,
     FluentIcon as FIF,
 )
 
-from manga_translator.workflow_stages import WORKFLOW_SPECS
+from manga_translator.workflow_stages import (
+    WORKFLOW_CATEGORY_SPECS,
+    WorkflowCategory,
+    get_category_workflow_specs,
+)
 from ui.widgets.file_workspace import FileWorkspace
+from ui.widgets.wheel_filter import NoWheelComboBox
 
 
 class _TranslationPage(QWidget):
@@ -50,21 +58,6 @@ def create_translation_page(self) -> QWidget:
     page_layout = QVBoxLayout(page)
     page_layout.setContentsMargins(12, 10, 12, 8)
     page_layout.setSpacing(8)
-
-    page_header = QWidget()
-    page_header_layout = QHBoxLayout(page_header)
-    page_header_layout.setContentsMargins(2, 0, 2, 0)
-    page_header_layout.setSpacing(10)
-    self.translation_page_title = BodyLabel(self._t("Normal Translation"))
-    self.translation_page_title.setStyleSheet("font-size: 16px; font-weight: 600;")
-    self.translation_page_subtitle = CaptionLabel(
-        self._t("Tip: Standard translation pipeline with detection, OCR, translation and rendering")
-    )
-    self.translation_page_subtitle.setWordWrap(False)
-    self.translation_page_subtitle.setToolTip(self.translation_page_subtitle.text())
-    page_header_layout.addWidget(self.translation_page_title)
-    page_header_layout.addWidget(self.translation_page_subtitle, 1)
-    page_layout.addWidget(page_header)
 
     input_card = CardWidget()
     input_layout = QVBoxLayout(input_card)
@@ -97,39 +90,100 @@ def create_translation_page(self) -> QWidget:
 
     task_card = CardWidget()
     task_layout = QGridLayout(task_card)
-    task_layout.setContentsMargins(12, 8, 12, 8)
+    task_layout.setContentsMargins(12, 10, 12, 10)
     task_layout.setHorizontalSpacing(8)
-    task_layout.setVerticalSpacing(4)
+    task_layout.setVerticalSpacing(6)
     self.translation_task_title = BodyLabel(self._t("Translation Task"))
     self.translation_task_title.setStyleSheet("font-weight: 600;")
     task_layout.addWidget(self.translation_task_title, 0, 0, 1, 6)
 
+    self.workflow_info_strip = QWidget()
+    self.workflow_info_strip.setObjectName("workflow_info_strip")
+    self.workflow_info_strip.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+    info_strip_layout = QVBoxLayout(self.workflow_info_strip)
+    info_strip_layout.setContentsMargins(0, 2, 0, 8)
+    info_strip_layout.setSpacing(4)
+
+    info_top_row = QHBoxLayout()
+    info_top_row.setContentsMargins(0, 0, 0, 0)
+    info_top_row.setSpacing(6)
+    self.translation_page_title = BodyLabel(self._t("Normal Translation"))
+    self.translation_page_title.setStyleSheet("font-size: 14px; font-weight: 600;")
+    self.workflow_badge_label = CaptionLabel("")
+    self.workflow_badge_label.setVisible(False)
+    self.workflow_badge_sep = CaptionLabel("|")
+    self.workflow_badge_sep.setVisible(False)
+    self.workflow_stage_bar = QWidget()
+    self.workflow_stage_layout = QHBoxLayout(self.workflow_stage_bar)
+    self.workflow_stage_layout.setContentsMargins(0, 0, 0, 0)
+    self.workflow_stage_layout.setSpacing(4)
+    info_top_row.addWidget(self.translation_page_title)
+    info_top_row.addWidget(self.workflow_badge_label)
+    info_top_row.addWidget(self.workflow_badge_sep)
+    info_top_row.addWidget(self.workflow_stage_bar)
+    info_top_row.addStretch(1)
+    info_strip_layout.addLayout(info_top_row)
+
+    self.translation_page_subtitle = CaptionLabel(
+        self._t("Tip: Standard translation pipeline with detection, OCR, translation and rendering")
+    )
+    self.translation_page_subtitle.setWordWrap(True)
+    self.translation_page_subtitle.setToolTip(self.translation_page_subtitle.text())
+    info_strip_layout.addWidget(self.translation_page_subtitle)
+    task_layout.addWidget(self.workflow_info_strip, 1, 0, 1, 6)
+
     self.output_folder_label = CaptionLabel(self._t("Output Directory:"))
-    task_layout.addWidget(self.output_folder_label, 1, 0)
+    task_layout.addWidget(self.output_folder_label, 2, 0)
     self.output_folder_input = LineEdit()
     self.output_folder_input.setPlaceholderText(self._t("Select or drag output folder..."))
-    task_layout.addWidget(self.output_folder_input, 1, 1, 1, 3)
+    task_layout.addWidget(self.output_folder_input, 2, 1, 1, 3)
     self.browse_button = PushButton(self._t("Browse..."))
     self.open_button = PushButton(self._t("Open"))
-    task_layout.addWidget(self.browse_button, 1, 4)
-    task_layout.addWidget(self.open_button, 1, 5)
+    task_layout.addWidget(self.browse_button, 2, 4)
+    task_layout.addWidget(self.open_button, 2, 5)
 
     self.workflow_mode_label = CaptionLabel(self._t("Translation Workflow Mode:"))
-    task_layout.addWidget(self.workflow_mode_label, 2, 0)
-    self.workflow_mode_combo = ComboBox()
-    self.workflow_mode_combo.addItems(
-        [self._t(spec.label_key) for spec in WORKFLOW_SPECS]
+    task_layout.addWidget(self.workflow_mode_label, 3, 0)
+
+    workflow_controls = QWidget()
+    workflow_controls_layout = QHBoxLayout(workflow_controls)
+    workflow_controls_layout.setContentsMargins(0, 0, 0, 0)
+    workflow_controls_layout.setSpacing(8)
+
+    self.workflow_category_segment = SegmentedWidget()
+    self.workflow_category_segment.setSizePolicy(
+        QSizePolicy.Policy.Maximum,
+        QSizePolicy.Policy.Fixed,
     )
-    task_layout.addWidget(self.workflow_mode_combo, 2, 1, 1, 2)
-    self.workflow_mode_hint_label = CaptionLabel(
-        self._t("Choose translation workflow mode before starting the task.")
+    for cat_spec in WORKFLOW_CATEGORY_SPECS:
+        self.workflow_category_segment.addItem(
+            cat_spec.category.value,
+            self._t(cat_spec.label_key),
+        )
+    self.workflow_category_segment.setCurrentItem(WorkflowCategory.TRANSLATION.value)
+
+    self.workflow_mode_combo = NoWheelComboBox()
+    self.workflow_mode_combo.setMinimumWidth(180)
+    self.workflow_mode_combo.setSizePolicy(
+        QSizePolicy.Policy.Preferred,
+        QSizePolicy.Policy.Fixed,
     )
-    self.workflow_mode_hint_label.setWordWrap(False)
-    self.workflow_mode_hint_label.setToolTip(self.workflow_mode_hint_label.text())
-    task_layout.addWidget(self.workflow_mode_hint_label, 2, 3, 1, 2)
+    for spec in get_category_workflow_specs(WorkflowCategory.TRANSLATION):
+        self.workflow_mode_combo.addItem(self._t(spec.label_key), userData=spec.mode)
+
+    self.workflow_local_json_checkbox = CheckBox(self._t("label_export_from_local_json"))
+    self.workflow_local_json_checkbox.setToolTip(self._t("desc_cli_export_from_local_json"))
+    self.workflow_local_json_checkbox.setVisible(False)
+
+    workflow_controls_layout.addWidget(self.workflow_category_segment)
+    workflow_controls_layout.addWidget(self.workflow_mode_combo)
+    workflow_controls_layout.addWidget(self.workflow_local_json_checkbox)
+    workflow_controls_layout.addStretch(1)
+    task_layout.addWidget(workflow_controls, 3, 1, 1, 4)
+
     self.start_button = PrimaryPushButton(self._t("Start Translation"))
     self.start_button.setFixedHeight(36)
-    task_layout.addWidget(self.start_button, 2, 5)
+    task_layout.addWidget(self.start_button, 3, 5)
     page_layout.addWidget(task_card, 0)
     self.translation_task_card = task_card
 
@@ -148,6 +202,10 @@ def create_translation_page(self) -> QWidget:
     self.browse_button.clicked.connect(self.controller.select_output_folder)
     self.open_button.clicked.connect(self.controller.open_output_folder)
     self.start_button.clicked.connect(self.controller.start_backend_task)
+    self.workflow_category_segment.currentItemChanged.connect(self._on_workflow_category_changed)
     self.workflow_mode_combo.currentIndexChanged.connect(self._on_workflow_mode_changed)
+    self.workflow_local_json_checkbox.toggled.connect(self._on_workflow_local_json_toggled)
+    if hasattr(self, "_update_workflow_mode_description"):
+        self._update_workflow_mode_description()
 
     return page

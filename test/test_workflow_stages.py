@@ -3,14 +3,21 @@ import _bootstrap  # noqa: I001
 from types import SimpleNamespace
 
 import pytest
+from PyQt6.QtWidgets import QApplication
+
+_QT_APP = QApplication.instance() or QApplication([])
 
 from core.config_models import AppSettings
 from manga_translator.workflow_stages import (
+    WORKFLOW_CATEGORY_SPECS,
     WORKFLOW_CLI_FLAGS,
     WORKFLOW_SPECS,
     PipelineStage,
+    WorkflowCategory,
     WorkflowMode,
     apply_workflow_mode_to_cli,
+    get_category_workflow_specs,
+    get_workflow_category_spec,
     get_workflow_spec,
     resolve_workflow_mode,
     resolve_workflow_plan,
@@ -25,6 +32,21 @@ def test_workflow_specs_indices_flags_and_modes_are_consistent():
     assert len(WORKFLOW_CLI_FLAGS) == 10
     assert WORKFLOW_SPECS[0].mode is WorkflowMode.NORMAL
     assert WORKFLOW_SPECS[0].cli_flag is None
+
+    # Categories partition all 11 workflow modes cleanly.
+    categorized_modes = []
+    for cat_spec in WORKFLOW_CATEGORY_SPECS:
+        assert cat_spec.default_mode in cat_spec.modes
+        assert get_workflow_category_spec(cat_spec.category.value) is cat_spec
+        cat_specs = get_category_workflow_specs(cat_spec.category)
+        assert [s.mode for s in cat_specs] == list(cat_spec.modes)
+        for s in cat_specs:
+            assert s.category is cat_spec.category
+            assert len(s.display_steps) >= 1
+        categorized_modes.extend(cat_spec.modes)
+
+    assert len(categorized_modes) == len(WORKFLOW_SPECS)
+    assert set(categorized_modes) == {spec.mode for spec in WORKFLOW_SPECS}
 
 
 @pytest.mark.parametrize("spec", WORKFLOW_SPECS, ids=lambda s: s.mode.value)
@@ -150,11 +172,9 @@ def test_template_and_local_json_export_legacy_semantics():
 
 
 def test_ui_runtime_and_main_window_prompt_match_workflow_specs():
-    from PyQt6.QtWidgets import QApplication, QComboBox, QLabel, QPushButton
+    from PyQt6.QtWidgets import QComboBox, QLabel, QPushButton
     from desktop_qt_ui.ui.main_page import runtime as main_view_runtime
     from desktop_qt_ui.ui.main_window import MainWindow
-
-    _app = QApplication.instance() or QApplication([])
 
     cfg = AppSettings()
 
@@ -365,3 +385,153 @@ def test_required_api_sections_and_stage_aware_validation(monkeypatch):
     apply_workflow_mode_to_cli(resume_cfg, WorkflowMode.TRANSLATE_FROM_BOXES)
     assert MainAppLogic._validate_runtime_api_requirements(controller, resume_cfg) is False
     assert checked_sections == ["translation", "ocr", "color", "render"]
+
+
+def test_categorized_translation_page_workflow_controls_and_sync():
+    from PyQt6.QtWidgets import QCheckBox, QLabel
+    from desktop_qt_ui.ui.main_page import runtime as main_view_runtime
+    from desktop_qt_ui.ui.main_page.pages.translation_page import create_translation_page
+
+    cfg = AppSettings()
+
+    class _CfgSvc:
+        def __init__(self, c):
+            self.c = c
+            self.save_count = 0
+
+        def get_config(self):
+            return self.c
+
+        def set_config(self, c):
+            self.c = c
+
+        def save_config_file(self):
+            self.save_count += 1
+            return True
+
+    cfg_svc = _CfgSvc(cfg)
+    settings_toggle = QCheckBox()
+
+    class _Host:
+        def __init__(self):
+            self.config_service = cfg_svc
+            self.controller = SimpleNamespace(
+                state_manager=SimpleNamespace(is_translating=lambda: False),
+                file_list_data_service=None,
+                add_folder=lambda: None,
+                remove_file=lambda _p: None,
+                clear_file_list=lambda: None,
+                select_output_folder=lambda: None,
+                open_output_folder=lambda: None,
+                start_backend_task=lambda: None,
+                stop_task=lambda: None,
+            )
+            self._settings_value_bindings = {
+                "cli.export_from_local_json": (settings_toggle, {}),
+            }
+
+        def _t(self, key, **_kw):
+            return key
+
+        def _trigger_add_files(self):
+            return None
+
+        _on_workflow_category_changed = main_view_runtime.on_workflow_category_changed
+        _on_workflow_mode_changed = main_view_runtime.on_workflow_mode_changed
+        _on_workflow_local_json_toggled = main_view_runtime.on_workflow_local_json_toggled
+        _update_workflow_mode_description = main_view_runtime.update_workflow_mode_description
+        _sync_workflow_mode_from_config = main_view_runtime.sync_workflow_mode_from_config
+        update_start_button_text = main_view_runtime.update_start_button_text
+        _enable_stop_button = main_view_runtime.enable_stop_button
+
+    host = _Host()
+    page = create_translation_page(host)
+    assert page is not None
+
+    def _step_labels():
+        labels = []
+        for idx in range(host.workflow_stage_layout.count()):
+            w = host.workflow_stage_layout.itemAt(idx).widget()
+            if isinstance(w, QLabel) and w.text() != "›":
+                labels.append(w.text())
+        return labels
+
+    # Initial state: Translation -> Normal
+    assert host.workflow_category_segment.currentRouteKey() == WorkflowCategory.TRANSLATION.value
+    assert host.workflow_mode_combo.count() == 5
+    assert host.workflow_mode_combo.currentData() is WorkflowMode.NORMAL
+    assert host.workflow_local_json_checkbox.isHidden() is True
+    assert host.workflow_badge_label.isHidden() is True
+    assert host.workflow_badge_sep.isHidden() is True
+    assert _step_labels() == [
+        "Workflow Step Detect",
+        "Workflow Step OCR",
+        "Workflow Step Translate",
+        "Workflow Step Inpaint",
+        "Workflow Step Render",
+    ]
+
+    # Switch to Detect Only inside Translation category
+    host.workflow_mode_combo.setCurrentIndex(1)
+    assert resolve_workflow_mode(cfg_svc.get_config()) is WorkflowMode.DETECT_ONLY
+    assert host.start_button.text() == "Start Detection"
+    assert host.workflow_badge_label.text() == "Workflow Badge JSON Boxes"
+    assert host.workflow_badge_label.isHidden() is False
+    assert host.workflow_badge_sep.isHidden() is False
+
+    # Switch category to Image -> defaults to Inpaint Only
+    host.workflow_category_segment.setCurrentItem(WorkflowCategory.IMAGE.value)
+    assert resolve_workflow_mode(cfg_svc.get_config()) is WorkflowMode.INPAINT_ONLY
+    assert host.workflow_mode_combo.count() == 3
+    assert host.workflow_mode_combo.currentData() is WorkflowMode.INPAINT_ONLY
+    assert host.workflow_local_json_checkbox.isHidden() is True
+    assert _step_labels() == [
+        "Workflow Step Detect",
+        "Workflow Step Mask",
+        "Workflow Step Inpaint",
+    ]
+
+    # Switch back to Translation -> remembers Detect Only
+    host.workflow_category_segment.setCurrentItem(WorkflowCategory.TRANSLATION.value)
+    assert resolve_workflow_mode(cfg_svc.get_config()) is WorkflowMode.DETECT_ONLY
+    assert host.workflow_mode_combo.currentData() is WorkflowMode.DETECT_ONLY
+
+    # Switch to Text & Transfer -> defaults to Export Translation & shows local JSON checkbox
+    host.workflow_category_segment.setCurrentItem(WorkflowCategory.TEXT_IO.value)
+    assert resolve_workflow_mode(cfg_svc.get_config()) is WorkflowMode.EXPORT_TRANSLATION
+    assert host.workflow_local_json_checkbox.isHidden() is False
+    assert host.workflow_local_json_checkbox.isChecked() is False
+
+    # Toggle local JSON checkbox -> persists config, updates Settings toggle, switches step pills
+    host.workflow_local_json_checkbox.setChecked(True)
+    assert cfg_svc.get_config().cli.export_from_local_json is True
+    assert settings_toggle.isChecked() is True
+    assert host.workflow_badge_label.text() == "Workflow Badge Local JSON"
+    assert _step_labels() == [
+        "Workflow Step Local JSON",
+        "Workflow Step Export TXT",
+    ]
+    assert "local JSON" in host.translation_page_subtitle.text()
+
+    # Switch to Replace Translation -> hides local JSON checkbox
+    host.workflow_mode_combo.setCurrentIndex(2)
+    assert resolve_workflow_mode(cfg_svc.get_config()) is WorkflowMode.REPLACE_TRANSLATION
+    assert host.workflow_local_json_checkbox.isHidden() is True
+
+    # Translating state disables workflow controls and re-enables afterwards
+    main_view_runtime.on_translation_state_changed(host, True)
+    assert host.workflow_category_segment.isEnabled() is False
+    assert host.workflow_mode_combo.isEnabled() is False
+    assert host.workflow_local_json_checkbox.isEnabled() is False
+
+    main_view_runtime.on_translation_state_changed(host, False)
+    assert host.workflow_category_segment.isEnabled() is True
+    assert host.workflow_mode_combo.isEnabled() is True
+    assert host.workflow_local_json_checkbox.isEnabled() is True
+
+    # External config mutation syncs back to UI
+    apply_workflow_mode_to_cli(cfg_svc.get_config(), WorkflowMode.UPSCALE_ONLY)
+    host._sync_workflow_mode_from_config()
+    assert host.workflow_category_segment.currentRouteKey() == WorkflowCategory.IMAGE.value
+    assert host.workflow_mode_combo.currentData() is WorkflowMode.UPSCALE_ONLY
+    assert _step_labels() == ["Workflow Step Upscale"]

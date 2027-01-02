@@ -1021,6 +1021,8 @@ def _on_setting_changed(self, value, full_key, display_map=None):
     
     self._settings_rendered_signature = None
     self.setting_changed.emit(full_key, final_value)
+    if full_key == "cli.export_from_local_json" and hasattr(self, "_sync_workflow_mode_from_config"):
+        self._sync_workflow_mode_from_config()
     if full_key in {
         "translator.translator",
         "ocr.ocr",

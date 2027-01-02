@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import (
 )
 from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget, ProgressBar
 
-from manga_translator.workflow_stages import WORKFLOW_SPECS
+from manga_translator.workflow_stages import WORKFLOW_CATEGORY_SPECS
 from services import get_config_service, get_i18n_manager
 from services.update_service import UpdateChecker, UpdateInfo, launch_update_maintenance
 from ui.main_page import dynamic_settings as main_view_dynamic
@@ -129,7 +129,9 @@ class MainView(QObject):
     _enable_stop_button = main_view_runtime.enable_stop_button
     set_stopping_state = main_view_runtime.set_stopping_state
     _sync_workflow_mode_from_config = main_view_runtime.sync_workflow_mode_from_config
+    _on_workflow_category_changed = main_view_runtime.on_workflow_category_changed
     _on_workflow_mode_changed = main_view_runtime.on_workflow_mode_changed
+    _on_workflow_local_json_toggled = main_view_runtime.on_workflow_local_json_toggled
     _update_workflow_mode_description = main_view_runtime.update_workflow_mode_description
     update_start_button_text = main_view_runtime.update_start_button_text
 
@@ -317,6 +319,7 @@ class MainView(QObject):
             self.batch_edit_panel.apply_theme()
         if hasattr(self, "settings_page") and self.settings_page:
             self.settings_page.update()
+        self._update_workflow_mode_description()
         self._refresh_api_slot_status_styles()
         self.file_list.refresh_empty_state_text()
         self.progress_bar.update()
@@ -441,25 +444,37 @@ class MainView(QObject):
         if hasattr(self, "open_button"):
             self.open_button.setText(self._t("Open"))
 
-        if hasattr(self, "workflow_mode_hint_label"):
-            self.workflow_mode_hint_label.setText(
-                self._t("Choose translation workflow mode before starting the task.")
-            )
         if hasattr(self, "workflow_mode_label"):
             self.workflow_mode_label.setText(self._t("Translation Workflow Mode:"))
-        current_index = 0
-        if hasattr(self, "workflow_mode_combo"):
-            current_index = self.workflow_mode_combo.currentIndex()
-            self.workflow_mode_combo.blockSignals(True)
-            try:
-                self.workflow_mode_combo.clear()
-                self.workflow_mode_combo.addItems(
-                    [self._t(spec.label_key) for spec in WORKFLOW_SPECS]
+        if hasattr(self, "workflow_category_segment"):
+            for cat_spec in WORKFLOW_CATEGORY_SPECS:
+                self.workflow_category_segment.setItemText(
+                    cat_spec.category.value,
+                    self._t(cat_spec.label_key),
                 )
-                self.workflow_mode_combo.setCurrentIndex(current_index)
-            finally:
-                self.workflow_mode_combo.blockSignals(False)
-        self._update_workflow_mode_description(current_index)
+            self.workflow_category_segment.updateGeometry()
+            adjust_indicator = getattr(
+                self.workflow_category_segment, "_adjustIndicatorPos", None
+            )
+            if callable(adjust_indicator):
+                def _safe_adjust(fn=adjust_indicator):
+                    try:
+                        fn()
+                    except RuntimeError:
+                        pass
+
+                QTimer.singleShot(0, _safe_adjust)
+        if hasattr(self, "workflow_local_json_checkbox"):
+            self.workflow_local_json_checkbox.setText(
+                self._t("label_export_from_local_json")
+            )
+            self.workflow_local_json_checkbox.setToolTip(
+                self._t("desc_cli_export_from_local_json")
+            )
+        if hasattr(self, "workflow_mode_combo"):
+            self._sync_workflow_mode_from_config()
+        else:
+            self._update_workflow_mode_description(0)
 
         self.update_start_button_text()
 

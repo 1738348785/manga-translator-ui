@@ -52,6 +52,32 @@ class WorkflowMode(str, Enum):
     TRANSLATE_FROM_BOXES = "translate_from_boxes"
 
 
+class WorkflowCategory(str, Enum):
+    """High-level Desktop UI grouping for workflow presets."""
+
+    TRANSLATION = "translation"
+    IMAGE = "image"
+    TEXT_IO = "text_io"
+
+
+@dataclass(frozen=True)
+class WorkflowDisplayStep:
+    """Single visual step pill rendered for a workflow preset in Desktop UI."""
+
+    label_key: str
+    active: bool = True
+
+
+@dataclass(frozen=True)
+class WorkflowCategorySpec:
+    """Static definition of one UI workflow category."""
+
+    category: WorkflowCategory
+    label_key: str
+    modes: Tuple[WorkflowMode, ...]
+    default_mode: WorkflowMode
+
+
 @dataclass(frozen=True)
 class WorkflowSpec:
     """Static definition of one workflow preset."""
@@ -71,11 +97,29 @@ class WorkflowSpec:
     prompt_open_in_editor: bool = False
     context_eligible_on_skip: bool = False
     skip_translation_and_render: bool = False
+    category: WorkflowCategory = WorkflowCategory.TRANSLATION
+    badge_key: Optional[str] = None
+    local_json_badge_key: Optional[str] = None
+    supports_local_json_export: bool = False
+    display_steps: Tuple[WorkflowDisplayStep, ...] = ()
+    local_json_display_steps: Tuple[WorkflowDisplayStep, ...] = ()
 
     def resolve_tip_key(self, *, export_from_local_json: bool = False) -> str:
         if export_from_local_json and self.local_json_tip_key:
             return self.local_json_tip_key
         return self.tip_key
+
+    def resolve_badge_key(self, *, export_from_local_json: bool = False) -> Optional[str]:
+        if export_from_local_json and self.local_json_badge_key:
+            return self.local_json_badge_key
+        return self.badge_key
+
+    def resolve_display_steps(
+        self, *, export_from_local_json: bool = False
+    ) -> Tuple[WorkflowDisplayStep, ...]:
+        if export_from_local_json and self.local_json_display_steps:
+            return self.local_json_display_steps
+        return self.display_steps
 
 
 _STANDARD_TRANSLATE_STAGES: FrozenSet[PipelineStage] = frozenset(
@@ -93,7 +137,7 @@ _STANDARD_TRANSLATE_STAGES: FrozenSet[PipelineStage] = frozenset(
 )
 
 
-# Ordered strictly by Desktop UI dropdown index (0..10).
+# Ordered strictly by legacy CLI/UI index (0..10) for full backwards compatibility.
 WORKFLOW_SPECS: Tuple[WorkflowSpec, ...] = (
     WorkflowSpec(
         mode=WorkflowMode.NORMAL,
@@ -107,6 +151,14 @@ WORKFLOW_SPECS: Tuple[WorkflowSpec, ...] = (
         supports_hq_batch=True,
         prompt_open_in_editor=True,
         context_eligible_on_skip=True,
+        category=WorkflowCategory.TRANSLATION,
+        display_steps=(
+            WorkflowDisplayStep("Workflow Step Detect", True),
+            WorkflowDisplayStep("Workflow Step OCR", True),
+            WorkflowDisplayStep("Workflow Step Translate", True),
+            WorkflowDisplayStep("Workflow Step Inpaint", True),
+            WorkflowDisplayStep("Workflow Step Render", True),
+        ),
     ),
     WorkflowSpec(
         mode=WorkflowMode.EXPORT_TRANSLATION,
@@ -129,6 +181,20 @@ WORKFLOW_SPECS: Tuple[WorkflowSpec, ...] = (
         local_json_tip_key="Tip: Reads existing local JSON and exports translated text only; no detection, OCR, API translation, or JSON write-back",
         concurrent_block_label="export translation",
         supports_hq_batch=True,
+        category=WorkflowCategory.TEXT_IO,
+        badge_key="Workflow Badge Output Translated TXT",
+        local_json_badge_key="Workflow Badge Local JSON",
+        supports_local_json_export=True,
+        display_steps=(
+            WorkflowDisplayStep("Workflow Step Detect", True),
+            WorkflowDisplayStep("Workflow Step OCR", True),
+            WorkflowDisplayStep("Workflow Step Translate", True),
+            WorkflowDisplayStep("Workflow Step Export TXT", True),
+        ),
+        local_json_display_steps=(
+            WorkflowDisplayStep("Workflow Step Local JSON", True),
+            WorkflowDisplayStep("Workflow Step Export TXT", True),
+        ),
     ),
     WorkflowSpec(
         mode=WorkflowMode.EXPORT_ORIGINAL,
@@ -150,6 +216,19 @@ WORKFLOW_SPECS: Tuple[WorkflowSpec, ...] = (
         local_json_tip_key="Tip: Reads existing local JSON and exports original text only; no detection, OCR, API translation, or JSON write-back",
         concurrent_block_label="export original text",
         force_single_batch=True,
+        category=WorkflowCategory.TEXT_IO,
+        badge_key="Workflow Badge Output Original TXT",
+        local_json_badge_key="Workflow Badge Local JSON",
+        supports_local_json_export=True,
+        display_steps=(
+            WorkflowDisplayStep("Workflow Step Detect", True),
+            WorkflowDisplayStep("Workflow Step OCR", True),
+            WorkflowDisplayStep("Workflow Step Export TXT", True),
+        ),
+        local_json_display_steps=(
+            WorkflowDisplayStep("Workflow Step Local JSON", True),
+            WorkflowDisplayStep("Workflow Step Export TXT", True),
+        ),
     ),
     WorkflowSpec(
         mode=WorkflowMode.TRANSLATE_JSON_ONLY,
@@ -160,6 +239,15 @@ WORKFLOW_SPECS: Tuple[WorkflowSpec, ...] = (
         start_button_key="Start JSON Translation",
         tip_key="Tip: Requires existing JSON data. The app reads original text from JSON, translates it, writes results back to JSON, and deletes imagename_original.txt after success",
         concurrent_block_label="translate JSON only",
+        category=WorkflowCategory.TRANSLATION,
+        badge_key="Workflow Badge Needs JSON Original",
+        display_steps=(
+            WorkflowDisplayStep("Workflow Step Detect", False),
+            WorkflowDisplayStep("Workflow Step OCR", False),
+            WorkflowDisplayStep("Workflow Step Translate", True),
+            WorkflowDisplayStep("Workflow Step Inpaint", False),
+            WorkflowDisplayStep("Workflow Step Render", False),
+        ),
     ),
     WorkflowSpec(
         mode=WorkflowMode.LOAD_TEXT,
@@ -180,6 +268,15 @@ WORKFLOW_SPECS: Tuple[WorkflowSpec, ...] = (
         tip_key="Tip: Will read TXT files from manga_translator_work/originals/ or translations/ and render (prioritize _original.txt)",
         concurrent_block_label="load translation",
         prompt_open_in_editor=True,
+        category=WorkflowCategory.TRANSLATION,
+        badge_key="Workflow Badge Needs Translated Text",
+        display_steps=(
+            WorkflowDisplayStep("Workflow Step Detect", False),
+            WorkflowDisplayStep("Workflow Step OCR", False),
+            WorkflowDisplayStep("Workflow Step Translate", False),
+            WorkflowDisplayStep("Workflow Step Inpaint", True),
+            WorkflowDisplayStep("Workflow Step Render", True),
+        ),
     ),
     WorkflowSpec(
         mode=WorkflowMode.COLORIZE_ONLY,
@@ -192,6 +289,9 @@ WORKFLOW_SPECS: Tuple[WorkflowSpec, ...] = (
         concurrent_block_label="colorize only",
         supports_hq_batch=True,
         skip_translation_and_render=True,
+        category=WorkflowCategory.IMAGE,
+        badge_key="Workflow Badge Image Only",
+        display_steps=(WorkflowDisplayStep("Workflow Step Colorize", True),),
     ),
     WorkflowSpec(
         mode=WorkflowMode.UPSCALE_ONLY,
@@ -204,6 +304,9 @@ WORKFLOW_SPECS: Tuple[WorkflowSpec, ...] = (
         concurrent_block_label="upscale only",
         supports_hq_batch=True,
         skip_translation_and_render=True,
+        category=WorkflowCategory.IMAGE,
+        badge_key="Workflow Badge Image Only",
+        display_steps=(WorkflowDisplayStep("Workflow Step Upscale", True),),
     ),
     WorkflowSpec(
         mode=WorkflowMode.INPAINT_ONLY,
@@ -224,6 +327,13 @@ WORKFLOW_SPECS: Tuple[WorkflowSpec, ...] = (
         concurrent_block_label="inpaint only",
         supports_hq_batch=True,
         skip_translation_and_render=True,
+        category=WorkflowCategory.IMAGE,
+        badge_key="Workflow Badge Clean Image",
+        display_steps=(
+            WorkflowDisplayStep("Workflow Step Detect", True),
+            WorkflowDisplayStep("Workflow Step Mask", True),
+            WorkflowDisplayStep("Workflow Step Inpaint", True),
+        ),
     ),
     WorkflowSpec(
         mode=WorkflowMode.REPLACE_TRANSLATION,
@@ -247,6 +357,14 @@ WORKFLOW_SPECS: Tuple[WorkflowSpec, ...] = (
         tip_key="Tip: Place translated images in manga_translator_work/translated_images with matching filenames. The app extracts translated text, matches regions on raw images, inpaints originals, and renders translated text.",
         concurrent_block_label="replace translation",
         prompt_open_in_editor=True,
+        category=WorkflowCategory.TEXT_IO,
+        badge_key="Workflow Badge Needs Translated Images",
+        display_steps=(
+            WorkflowDisplayStep("Workflow Step Extract Translated", True),
+            WorkflowDisplayStep("Workflow Step Match Raw", True),
+            WorkflowDisplayStep("Workflow Step Inpaint", True),
+            WorkflowDisplayStep("Workflow Step Render", True),
+        ),
     ),
     WorkflowSpec(
         mode=WorkflowMode.DETECT_ONLY,
@@ -266,6 +384,15 @@ WORKFLOW_SPECS: Tuple[WorkflowSpec, ...] = (
         force_single_batch=True,
         prompt_open_in_editor=True,
         skip_translation_and_render=True,
+        category=WorkflowCategory.TRANSLATION,
+        badge_key="Workflow Badge JSON Boxes",
+        display_steps=(
+            WorkflowDisplayStep("Workflow Step Detect", True),
+            WorkflowDisplayStep("Workflow Step OCR", False),
+            WorkflowDisplayStep("Workflow Step Translate", False),
+            WorkflowDisplayStep("Workflow Step Inpaint", False),
+            WorkflowDisplayStep("Workflow Step Render", False),
+        ),
     ),
     WorkflowSpec(
         mode=WorkflowMode.TRANSLATE_FROM_BOXES,
@@ -291,6 +418,15 @@ WORKFLOW_SPECS: Tuple[WorkflowSpec, ...] = (
         supports_hq_batch=True,
         prompt_open_in_editor=True,
         context_eligible_on_skip=True,
+        category=WorkflowCategory.TRANSLATION,
+        badge_key="Workflow Badge Needs JSON Boxes",
+        display_steps=(
+            WorkflowDisplayStep("Workflow Step Detect", False),
+            WorkflowDisplayStep("Workflow Step OCR", True),
+            WorkflowDisplayStep("Workflow Step Translate", True),
+            WorkflowDisplayStep("Workflow Step Inpaint", True),
+            WorkflowDisplayStep("Workflow Step Render", True),
+        ),
     ),
 )
 
@@ -299,6 +435,48 @@ WORKFLOW_SPEC_BY_MODE: Mapping[WorkflowMode, WorkflowSpec] = {
 }
 WORKFLOW_SPEC_BY_INDEX: Mapping[int, WorkflowSpec] = {
     spec.ui_index: spec for spec in WORKFLOW_SPECS
+}
+
+WORKFLOW_CATEGORY_SPECS: Tuple[WorkflowCategorySpec, ...] = (
+    WorkflowCategorySpec(
+        category=WorkflowCategory.TRANSLATION,
+        label_key="Workflow Category Translation",
+        modes=(
+            WorkflowMode.NORMAL,
+            WorkflowMode.DETECT_ONLY,
+            WorkflowMode.TRANSLATE_FROM_BOXES,
+            WorkflowMode.TRANSLATE_JSON_ONLY,
+            WorkflowMode.LOAD_TEXT,
+        ),
+        default_mode=WorkflowMode.NORMAL,
+    ),
+    WorkflowCategorySpec(
+        category=WorkflowCategory.IMAGE,
+        label_key="Workflow Category Image",
+        modes=(
+            WorkflowMode.INPAINT_ONLY,
+            WorkflowMode.UPSCALE_ONLY,
+            WorkflowMode.COLORIZE_ONLY,
+        ),
+        default_mode=WorkflowMode.INPAINT_ONLY,
+    ),
+    WorkflowCategorySpec(
+        category=WorkflowCategory.TEXT_IO,
+        label_key="Workflow Category Text IO",
+        modes=(
+            WorkflowMode.EXPORT_ORIGINAL,
+            WorkflowMode.EXPORT_TRANSLATION,
+            WorkflowMode.REPLACE_TRANSLATION,
+        ),
+        default_mode=WorkflowMode.EXPORT_TRANSLATION,
+    ),
+)
+
+WORKFLOW_CATEGORY_SPEC_BY_CATEGORY: Mapping[WorkflowCategory, WorkflowCategorySpec] = {
+    spec.category: spec for spec in WORKFLOW_CATEGORY_SPECS
+}
+WORKFLOW_CATEGORY_SPEC_BY_KEY: Mapping[str, WorkflowCategorySpec] = {
+    spec.category.value: spec for spec in WORKFLOW_CATEGORY_SPECS
 }
 WORKFLOW_CLI_FLAGS: Tuple[str, ...] = tuple(
     spec.cli_flag for spec in WORKFLOW_SPECS if spec.cli_flag is not None
@@ -383,11 +561,33 @@ def _read_flag(cli_source: Any, name: str, default: bool = False) -> bool:
     return bool(getattr(cli_source, name, default))
 
 
-def get_workflow_spec(mode_or_index: WorkflowMode | int) -> WorkflowSpec:
-    """Return the ``WorkflowSpec`` for a ``WorkflowMode`` or UI dropdown index."""
+def get_workflow_spec(mode_or_index: WorkflowMode | WorkflowSpec | int) -> WorkflowSpec:
+    """Return the ``WorkflowSpec`` for a ``WorkflowMode``, ``WorkflowSpec``, or UI index."""
+    if isinstance(mode_or_index, WorkflowSpec):
+        return mode_or_index
     if isinstance(mode_or_index, WorkflowMode):
         return WORKFLOW_SPEC_BY_MODE[mode_or_index]
     return WORKFLOW_SPEC_BY_INDEX.get(int(mode_or_index), WORKFLOW_SPEC_BY_MODE[WorkflowMode.NORMAL])
+
+
+def get_workflow_category_spec(
+    category: WorkflowCategory | str,
+) -> WorkflowCategorySpec:
+    """Return the ``WorkflowCategorySpec`` for a category enum or route key."""
+    if isinstance(category, WorkflowCategory):
+        return WORKFLOW_CATEGORY_SPEC_BY_CATEGORY[category]
+    return WORKFLOW_CATEGORY_SPEC_BY_KEY.get(
+        str(category or ""),
+        WORKFLOW_CATEGORY_SPEC_BY_CATEGORY[WorkflowCategory.TRANSLATION],
+    )
+
+
+def get_category_workflow_specs(
+    category: WorkflowCategory | str,
+) -> Tuple[WorkflowSpec, ...]:
+    """Return ordered ``WorkflowSpec`` entries belonging to a UI category."""
+    cat_spec = get_workflow_category_spec(category)
+    return tuple(WORKFLOW_SPEC_BY_MODE[mode] for mode in cat_spec.modes)
 
 
 def resolve_workflow_mode(source: Any) -> WorkflowMode:
